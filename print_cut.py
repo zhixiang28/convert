@@ -1387,3 +1387,77 @@ def fix_t_junctions(T, tol=1e-3):
         keep[list(first_e.keys())] = False
         T = np.concatenate([T[keep], np.array(out)])
     return T
+
+
+# ---------------------------------------------------------------- delete parts nobody will see
+def _view_dirs():
+    """Straight down, plus 8 views around at 20 degrees and 8 at 50 degrees above the horizon."""
+    dirs = [np.array([0.0, 0.0, 1.0])]
+    for elev in (20, 50):
+        e = math.radians(elev)
+        for k in range(8):
+            a = math.radians(22.5 + 45 * k)
+            dirs.append(np.array([math.cos(e) * math.cos(a), math.cos(e) * math.sin(a), math.sin(e)]))
+    return dirs
+
+
+def remove_hidden(model, log, px=20.0, step=10.0):
+    """Delete whole parts (groups) that cannot be seen from above or from the sides (the finished
+    model is never seen from below). Parts are sampled every `step` mm; a part is kept if any of its
+    points is in front in any of the views (depth buffer with `px` mm pixels)."""
+    to_mm = model['unit']['meters'] / 0.001
+    groups = model['groups']
+    if len(groups) < 2:
+        return model
+    pts, owner = [], []
+    for gi, g in enumerate(groups):
+        P = np.asarray(g.pos, dtype=np.float64).reshape(-1, 3) * to_mm
+        I = np.asarray(g.idx, dtype=np.int64).reshape(-1, 3)
+        if not len(I):
+            continue
+        T = P[I]
+        # split faces (longest edge in half) until no edge is longer than `step`, then use the
+        # centres of the small faces: an even spread with no holes, whatever the face shape
+        S = [P]
+        while len(T):
+            e = np.stack([np.linalg.norm(T[:, 1] - T[:, 0], axis=1), np.linalg.norm(T[:, 2] - T[:, 1], axis=1),
+                          np.linalg.norm(T[:, 0] - T[:, 2], axis=1)], 1)
+            big = e.max(1) > step
+            S.append(T[~big].mean(1))
+            T, e = T[big], e[big]
+            if not len(T):
+                break
+            k = e.argmax(1)  # longest edge k runs from corner k to corner k+1
+            r = np.arange(len(T))
+            A, B, C = T[r, k], T[r, (k + 1) % 3], T[r, (k + 2) % 3]
+            M = (A + B) / 2
+            T = np.concatenate([np.stack([A, M, C], 1), np.stack([M, B, C], 1)])
+        S = np.concatenate(S)
+        pts.append(S.astype(np.float32))
+        owner.append(np.full(len(S), gi, np.int32))
+    X = np.concatenate(pts)
+    own = np.concatenate(owner)
+    seen = np.zeros(len(groups), bool)
+    tol = 1.5 * px
+    for d in _view_dirs():
+        # coordinates with d as "up"
+        a = np.cross(d, [0.0, 0.0, 1.0]) if abs(d[2]) < 0.99 else np.array([1.0, 0.0, 0.0])
+        a /= np.linalg.norm(a)
+        b = np.cross(d, a)
+        U, V, H = X @ a.astype(np.float32), X @ b.astype(np.float32), X @ d.astype(np.float32)
+        iu = ((U - U.min()) / px).astype(np.int64)
+        iv = ((V - V.min()) / px).astype(np.int64)
+        cell = iu * (iv.max() + 1) + iv
+        top = np.full(cell.max() + 1, -np.inf, np.float32)
+        np.maximum.at(top, cell, H)
+        vis = H >= top[cell] - tol
+        seen[np.unique(own[vis])] = True
+        if seen.all():
+            break
+    keep = [g for g, s in zip(groups, seen) if s]
+    gone = len(groups) - len(keep)
+    tri_gone = sum(np.asarray(g.idx).size // 3 for g, s in zip(groups, seen) if not s)
+    model['groups'] = keep
+    log('  Hidden parts: %d of %d parts cannot be seen from above or the sides and were left out '
+        '(%d triangles).' % (gone, len(groups), tri_gone))
+    return model

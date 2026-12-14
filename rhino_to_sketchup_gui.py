@@ -292,6 +292,9 @@ class App(tk.Tk):
         self.flat_box = ttk.Checkbutton(f, text='Lay flat on the bed: each part before cutting, and every cut piece',
                                         variable=self.v_flat)
         self.flat_box.pack(anchor='w', padx=8, pady=(0, 4))
+        self.v_hide = tk.BooleanVar(value=False)
+        ttk.Checkbutton(f, text="Leave out parts that can't be seen from above or the sides (saves filament)",
+                        variable=self.v_hide).pack(anchor='w', padx=8, pady=(0, 4))
         self.v_as3mf = tk.BooleanVar(value=False)
         ttk.Checkbutton(f, text="Don't cut: save each part whole as a 3MF (each Rhino object a part), to split or cut in the slicer",
                         variable=self.v_as3mf).pack(anchor='w', padx=8, pady=(0, 8))
@@ -461,7 +464,7 @@ class App(tk.Tk):
             split = self.v_split.get()
             args = argparse.Namespace(split=None if split == 'grid' else split, cut=cut, layers=layers,
                                       hidden=self.v_hidden_p.get(), curves=False, subd=2, out=self.out_dir,
-                                      solid=solid, flat=self.v_flat.get(), as3mf=self.v_as3mf.get())
+                                      solid=solid, flat=self.v_flat.get(), as3mf=self.v_as3mf.get(), drop_hidden=self.v_hide.get())
         self.busy = kind
         self.set_buttons()
         self.open_btn.configure(state='disabled')

@@ -751,7 +751,8 @@ def make_print(path, args):
         if split == 'layer':
             split = 'object'  # an STL has no layers: it is one part, or its separate pieces
     else:
-        model = _load(path, args, by_object=split == 'object' or getattr(args, 'as3mf', False))
+        model = _load(path, args, by_object=split == 'object' or getattr(args, 'as3mf', False)
+                       or getattr(args, 'drop_hidden', False))
     model['lines'] = []  # printers need surfaces only
     if not model['groups']:
         log('  No 3D surfaces were found.')
@@ -760,6 +761,8 @@ def make_print(path, args):
     if path.lower().endswith('.stl'):
         base += '_stl'  # keeps "model.stl" and "model.3dm" from writing into the same folder
     out_dir = _out_dir(path, args)
+    if getattr(args, 'drop_hidden', False):
+        print_cut.remove_hidden(model, log)
     solid = getattr(args, 'solid', None)
     if solid:
         log('  Making every part a closed solid (filling holes; single surfaces get %g mm)...' % solid)
@@ -809,6 +812,9 @@ def main():
     ap.add_argument('--as3mf', action='store_true',
                     help='3D print step: save whole parts as 3MF (one per part, or one for the model) instead of '
                          'cutting them, to split or cut in the slicer.')
+    ap.add_argument('--drop-hidden', action='store_true',
+                    help='3D print step: leave out whole parts that cannot be seen from above or the sides '
+                         '(the finished model is never seen from below). Saves filament.')
     ap.add_argument('--flat', action='store_true',
                     help='3D print step with --parts: lay each part flat (biggest face down, turned to need the '
                          'fewest pieces) before checking the size and cutting.')
