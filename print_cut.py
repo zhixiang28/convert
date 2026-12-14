@@ -186,7 +186,7 @@ def cut(model, out_dir, base, build, log, info=None, close=True, flat=False):
             fh.write(rec.tobytes())
 
     edges = _cut_positions(model['groups'], to_mm, origin, size, build, n)
-    done, all_tris = 0, sum(len(g.idx) // 3 for g in model['groups'])
+    done, all_tris = 0, sum(np.asarray(g.idx).size // 3 for g in model['groups'])
     clipped = 0
     last_pct = [-1]
     caps_made = [0, 0]  # cut faces filled, cross-section outlines that did not close
