@@ -595,12 +595,17 @@ def make_print(path, args):
     if path.lower().endswith('.stl'):
         base += '_stl'  # keeps "model.stl" and "model.3dm" from writing into the same folder
     out_dir = _out_dir(path, args)
+    solid = getattr(args, 'solid', None)
+    if solid:
+        log('  Making every part a closed solid (filling holes; single surfaces get %g mm)...' % solid)
+        print_cut.make_solid(model, solid, log)
     if split:
         print_cut.report(model, log, build or (250, 250, 250), grid=False)
-        return bool(print_cut.write_parts(model, out_dir, base, split, build, log))
+        return bool(print_cut.write_parts(model, out_dir, base, split, build, log, flat=getattr(args, 'flat', False),
+                                         close=bool(solid)))
     build = build or (250, 250, 250)
-    log('  Cutting the whole model into %g x %g x %g mm pieces...' % tuple(build))
-    return bool(print_cut.cut(model, out_dir, base, build, log))
+    log('  Cutting the whole model into pieces that fit %g x %g x %g mm...' % tuple(build))
+    return bool(print_cut.cut(model, out_dir, base, build, log, close=bool(solid)))
 
 
 def parse_size(text):
@@ -628,6 +633,12 @@ def main():
     ap.add_argument('--parts', choices=['object', 'layer'], dest='split',
                     help='3D print step: one STL per Rhino object (for an STL: per separate piece) or per layer, '
                          'actual size in mm. With --cut, parts bigger than that size are cut into pieces that fit.')
+    ap.add_argument('--solid', type=float, metavar='MM', nargs='?', const=2.0,
+                    help='3D print step: make every part a closed solid first. Open objects are closed and filled; '
+                         'single surfaces (no volume) are given this thickness in mm (default 2).')
+    ap.add_argument('--flat', action='store_true',
+                    help='3D print step with --parts: lay each part flat (biggest face down, turned to need the '
+                         'fewest pieces) before checking the size and cutting.')
     ap.add_argument('--list-layers', action='store_true', help='just list the layers in each file and stop')
     ap.add_argument('--cut', type=parse_size, metavar='WxDxH',
                     help='3D print step: printer size in mm (e.g. 250x250x250 for a Bambu Lab printer). Without --parts '

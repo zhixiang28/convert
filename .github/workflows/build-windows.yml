@@ -49,6 +49,16 @@ jobs:
           for folder in ('t_parts', 't_stl_parts'):
               stls = [f for _, _, fs in os.walk(os.path.join('exetest', folder)) for f in fs if f.endswith('.stl')]
               assert len(stls) == 4, '%s: expected 4 pieces, got %s' % (folder, stls)
+          # make solid + lay flat: the 1 mm square becomes a 1 x 1 x 0.1 mm plate, cut into 4 closed pieces
+          subprocess.run([exe, '--cli', 't.3dm', '--parts', 'object', '--cut', '0.5x0.5x0.5', '--solid', '0.1', '--flat',
+                          '--out', 'exesolid'], timeout=300)
+          stls = [os.path.join(d, f) for d, _, fs in os.walk(os.path.join('exesolid', 't_parts')) for f in fs if f.endswith('.stl')]
+          assert len(stls) == 4, 'solid: expected 4 pieces, got %s' % stls
+          import struct
+          for s in stls:
+              data = open(s, 'rb').read()
+              n = struct.unpack('<I', data[80:84])[0]
+              assert n >= 12, '%s has only %d triangles: not a closed solid' % (s, n)
           print('packaged app converted, split and cut OK')
 
       - name: Build installer (per-user, no admin)

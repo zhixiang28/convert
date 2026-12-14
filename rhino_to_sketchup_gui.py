@@ -270,7 +270,21 @@ class App(tk.Tk):
         ttk.Label(f, text='Parts that fit the printer are saved whole; bigger ones are cut into pieces that fit.',
                   foreground='#555').pack(anchor='w', padx=8, pady=(0, 4))
         self.v_hidden_p = tk.BooleanVar(value=False)
-        ttk.Checkbutton(f, text='Include hidden objects and hidden layers (Rhino files)', variable=self.v_hidden_p).pack(anchor='w', padx=8, pady=(0, 8))
+        ttk.Checkbutton(f, text='Include hidden objects and hidden layers (Rhino files)', variable=self.v_hidden_p).pack(anchor='w', padx=8, pady=(0, 4))
+        r = ttk.Frame(f)
+        r.pack(fill='x', padx=8, pady=(0, 2))
+        self.v_solid = tk.BooleanVar(value=True)
+        self.v_thick = tk.StringVar(value='2')
+        ttk.Checkbutton(r, text='Make every part a closed, filled solid. Single surfaces get',
+                        variable=self.v_solid).pack(side='left')
+        ttk.Entry(r, textvariable=self.v_thick, width=4, justify='center').pack(side='left', padx=4)
+        ttk.Label(r, text='mm thick').pack(side='left')
+        self.v_flat = tk.BooleanVar(value=True)
+        self.flat_box = ttk.Checkbutton(f, text='Lay each part flat before cutting (fewest pieces, lowest height)',
+                                        variable=self.v_flat)
+        self.flat_box.pack(anchor='w', padx=8, pady=(0, 8))
+        self.v_split.trace_add('write', lambda *a: self.flat_box.configure(
+            state='disabled' if self.v_split.get() == 'grid' else 'normal'))
         self.go_print = ttk.Button(t2, text='Make 3D print files', command=lambda: self.go_or_stop('print'))
         self.go_print.pack(anchor='w', padx=10, pady=(4, 10), ipadx=16, ipady=4)
 
@@ -424,9 +438,19 @@ class App(tk.Tk):
             except ValueError:
                 messagebox.showinfo(APP, 'Type the printer size as three numbers in mm, e.g. 250, 250, 250.')
                 return
+            solid = None
+            if self.v_solid.get():
+                try:
+                    solid = float(self.v_thick.get())
+                    if solid <= 0:
+                        raise ValueError
+                except ValueError:
+                    messagebox.showinfo(APP, 'Type the wall thickness for single surfaces in mm, e.g. 2.')
+                    return
             split = self.v_split.get()
             args = argparse.Namespace(split=None if split == 'grid' else split, cut=cut, layers=layers,
-                                      hidden=self.v_hidden_p.get(), curves=False, subd=2, out=self.out_dir)
+                                      hidden=self.v_hidden_p.get(), curves=False, subd=2, out=self.out_dir,
+                                      solid=solid, flat=self.v_flat.get() and split != 'grid')
         self.busy = kind
         self.set_buttons()
         self.open_btn.configure(state='disabled')
