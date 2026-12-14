@@ -26,6 +26,7 @@ import re
 import struct
 import sys
 import time
+import uuid  # noqa: F401 - rhino3dm returns object ids as uuid.UUID; import it so app bundles include it
 from array import array
 
 try:
@@ -49,7 +50,7 @@ _log_sink = None  # the window app sets this to show progress in its log box
 def log(msg):
     if _log_sink:
         _log_sink(msg)
-    else:
+    elif sys.stdout is not None:  # a windowed .exe has no console
         print(msg, flush=True)
 
 
@@ -335,7 +336,7 @@ def write_dae(model, scale, meta, path):
         u = meta['outUnit']
         fh.write('<?xml version="1.0" encoding="utf-8"?>\n'
                  '<COLLADA xmlns="http://www.collada.org/2005/11/COLLADASchema" version="1.4.1">\n'
-                 '<asset><contributor><authoring_tool>Rhino to SketchUp converter</authoring_tool><comments>%s</comments></contributor>'
+                 '<asset><contributor><authoring_tool>Rhino File Convertor</authoring_tool><comments>%s</comments></contributor>'
                  '<created>%s</created><modified>%s</modified><unit name="%s" meter="%s"/><up_axis>Z_UP</up_axis></asset>\n'
                  % (xml(meta['source']), now, now, u['name'], u['meters']))
         effects, materials = [], []

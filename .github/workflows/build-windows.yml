@@ -25,8 +25,8 @@ jobs:
       - name: Install build tools
         run: python -m pip install rhino3dm pyinstaller
 
-      - name: Build RhinoToSketchUp.exe
-        run: pyinstaller --noconfirm --onefile --windowed --name RhinoToSketchUp --collect-all rhino3dm rhino_to_sketchup_gui.py
+      - name: Build RhinoFileConvertor.exe
+        run: pyinstaller --noconfirm --onefile --windowed --name RhinoFileConvertor --collect-all rhino3dm --hidden-import uuid rhino_to_sketchup_gui.py
 
       - name: Smoke test the converter
         shell: python
@@ -37,6 +37,12 @@ jobs:
           m.Faces.AddFace(0,1,2,3); f.Objects.AddMesh(m); f.Write('t.3dm', 8)
           subprocess.run([sys.executable, 'rhino_to_sketchup.py', 't.3dm', '--formats', 'obj,dae,stl'], check=True)
           assert os.path.getsize('t.obj') > 0
+          # now the packaged app itself, which is what people run
+          os.makedirs('exetest', exist_ok=True)
+          subprocess.run([r'dist\RhinoFileConvertor.exe', '--cli', 't.3dm', '--formats', 'obj,dae', '--out', 'exetest'], timeout=300)
+          for f in ('t.obj', 't.mtl', 't.dae'):
+              assert os.path.getsize(os.path.join('exetest', f)) > 0, f + ' missing: the packaged app failed'
+          print('packaged app converted OK')
 
       - name: Build installer (per-user, no admin)
         shell: pwsh
@@ -46,14 +52,14 @@ jobs:
             if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress | Out-Null }
             $env:Path += ";${env:ProgramFiles(x86)}\Inno Setup 6"
           }
-          iscc /DAppVersion=1.0.${{ github.run_number }} installer\RhinoToSketchUp.iss
+          iscc /DAppVersion=1.0.${{ github.run_number }} installer\RhinoFileConvertor.iss
 
       - uses: actions/upload-artifact@v4
         with:
-          name: RhinoToSketchUp-windows
+          name: RhinoFileConvertor-windows
           path: |
-            dist/RhinoToSketchUp.exe
-            dist/RhinoToSketchUp-Setup.exe
+            dist/RhinoFileConvertor.exe
+            dist/RhinoFileConvertor-Setup.exe
 
       - name: Publish to the "windows-app" release
         shell: pwsh
@@ -62,6 +68,8 @@ jobs:
         run: |
           gh release view windows-app *> $null
           if ($LASTEXITCODE -ne 0) {
-            gh release create windows-app --target $env:GITHUB_SHA --title "Rhino to SketchUp - Windows app" --notes "RhinoToSketchUp-Setup.exe installs for your user only (no admin needed). RhinoToSketchUp.exe runs without installing."
+            gh release create windows-app --target $env:GITHUB_SHA --title "Rhino File Convertor - Windows app" --notes "RhinoFileConvertor-Setup.exe installs for your user only (no admin needed). RhinoFileConvertor.exe runs without installing."
           }
-          gh release upload windows-app dist/RhinoToSketchUp-Setup.exe dist/RhinoToSketchUp.exe --clobber
+          gh release edit windows-app --title "Rhino File Convertor - Windows app" --notes "RhinoFileConvertor-Setup.exe installs for your user only (no admin needed). RhinoFileConvertor.exe runs without installing."
+          gh release upload windows-app dist/RhinoFileConvertor-Setup.exe dist/RhinoFileConvertor.exe --clobber
+          foreach ($old in 'RhinoToSketchUp-Setup.exe', 'RhinoToSketchUp.exe') { gh release delete-asset windows-app $old -y 2>$null }

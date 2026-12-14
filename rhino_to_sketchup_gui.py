@@ -1,21 +1,26 @@
 #!/usr/bin/env python3
-"""Window app for rhino_to_sketchup.py: pick .3dm files, choose formats, convert.
+"""Rhino File Convertor: window app for rhino_to_sketchup.py.
 
-Runs entirely on this computer, so large files (hundreds of MB) work as long as
-there is enough RAM (about 2x the file size).
+Pick .3dm files, choose formats, convert. Runs entirely on this computer, so
+large files (hundreds of MB) work as long as there is enough RAM (about 2x the
+file size). The conversion runs in a separate process so the window stays
+responsive while the Rhino reader is busy.
+
+Run with arguments to use it from the command line instead, e.g.
+    RhinoFileConvertor.exe --cli model.3dm --formats obj
 """
 import argparse
+import multiprocessing as mp
 import os
 import queue
 import subprocess
 import sys
-import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 import rhino_to_sketchup as conv
 
-APP = 'Rhino to SketchUp converter'
+APP = 'Rhino File Convertor'
 UNITS = ['Same as Rhino file', 'millimeter', 'centimeter', 'meter', 'inch', 'foot']
 
 
@@ -28,6 +33,26 @@ def open_folder(path):
         subprocess.Popen(['xdg-open', path])
 
 
+def run_job(files, args, q):
+    """Runs in a child process: the Rhino reader holds Python's lock while it
+    works, which would freeze the window if it ran in the same process."""
+    conv._log_sink = lambda m: q.put(('log', m))
+    ok_all, last = True, None
+    for p in files:
+        try:
+            ok = conv.convert(p, args)
+            if ok:
+                last = args.out or os.path.dirname(os.path.abspath(p))
+            ok_all = ok_all and ok
+        except MemoryError:
+            q.put(('log', '  Ran out of memory. Close other programs, or split the model in Rhino (Export Selected).'))
+            ok_all = False
+        except Exception as e:  # show any reader/writer problem in the log instead of crashing
+            q.put(('log', '  Could not convert: %s' % e))
+            ok_all = False
+    q.put(('done', (ok_all, last)))
+
+
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
@@ -36,7 +61,8 @@ class App(tk.Tk):
         self.files = []
         self.out_dir = None  # None = next to each .3dm
         self.last_out = None
-        self.msgs = queue.Queue()
+        self.msgs = None
+        self.proc = None
         self.busy = False
 
         pad = {'padx': 12, 'pady': 6}
@@ -90,7 +116,7 @@ class App(tk.Tk):
         # go
         grow = ttk.Frame(root)
         grow.pack(fill='x', **pad)
-        self.go = ttk.Button(grow, text='Convert', command=self.start)
+        self.go = ttk.Button(grow, text='Convert', command=self.go_or_stop)
         self.go.pack(side='left', ipadx=16, ipady=4)
         self.open_btn = ttk.Button(grow, text='Open output folder', command=lambda: open_folder(self.last_out), state='disabled')
         self.open_btn.pack(side='left', padx=8)
@@ -118,15 +144,25 @@ class App(tk.Tk):
         self.log.configure(state='disabled')
 
     def pump(self):
-        try:
-            while True:
-                kind, val = self.msgs.get_nowait()
-                if kind == 'log':
-                    self.write(val)
-                elif kind == 'done':
-                    self.finish(val)
-        except queue.Empty:
-            pass
+        if self.msgs is not None:
+            try:
+                while True:
+                    kind, val = self.msgs.get_nowait()
+                    if kind == 'log':
+                        self.write(val)
+                    elif kind == 'done':
+                        self.finish(val)
+                        break
+            except queue.Empty:
+                pass
+            except (EOFError, OSError):
+                pass
+            if self.busy and self.proc is not None and not self.proc.is_alive():
+                # the worker ended without reporting: usually Windows ran out of memory
+                code = self.proc.exitcode
+                self.write('  The conversion stopped unexpectedly (code %s). This usually means the computer ran out of '
+                           'memory: close other programs, or split the model in Rhino (Export Selected).' % code)
+                self.finish((False, None))
         self.after(100, self.pump)
 
     def add_files(self):
@@ -148,9 +184,20 @@ class App(tk.Tk):
             self.out_label.configure(text=d)
 
     # ---- convert
-    def start(self):
+    def go_or_stop(self):
         if self.busy:
-            return
+            self.stop()
+        else:
+            self.start()
+
+    def stop(self):
+        if self.proc is not None and self.proc.is_alive():
+            self.proc.terminate()
+            self.proc.join(5)
+        self.write('Stopped.')
+        self.finish((False, None), quiet=True)
+
+    def start(self):
         if not self.files:
             messagebox.showinfo(APP, 'Add at least one .3dm file first.')
             return
@@ -162,39 +209,32 @@ class App(tk.Tk):
         args = argparse.Namespace(formats=','.join(fmts), units='auto' if u == UNITS[0] else u,
                                   hidden=self.v_hidden.get(), curves=self.v_curves.get(), subd=2, out=self.out_dir)
         self.busy = True
-        self.go.configure(state='disabled')
+        self.go.configure(text='Stop')
         self.open_btn.configure(state='disabled')
         self.bar.start(12)
         self.write('')
-        threading.Thread(target=self.work, args=(list(self.files), args), daemon=True).start()
+        self.msgs = mp.Queue()
+        self.proc = mp.Process(target=run_job, args=(list(self.files), args, self.msgs), daemon=True)
+        self.proc.start()
 
-    def work(self, files, args):
-        conv._log_sink = lambda m: self.msgs.put(('log', m))
-        ok_all, last = True, None
-        for p in files:
-            try:
-                ok = conv.convert(p, args)
-                if ok:
-                    last = args.out or os.path.dirname(os.path.abspath(p))
-                ok_all = ok_all and ok
-            except MemoryError:
-                self.msgs.put(('log', '  Ran out of memory. Close other programs, or split the model in Rhino (Export Selected).'))
-                ok_all = False
-            except Exception as e:  # show any reader/writer problem in the log instead of crashing
-                self.msgs.put(('log', '  Could not convert: %s' % e))
-                ok_all = False
-        self.msgs.put(('done', (ok_all, last)))
-
-    def finish(self, result):
+    def finish(self, result, quiet=False):
         ok, last = result
         self.busy = False
+        self.proc = None
+        self.msgs = None
         self.bar.stop()
-        self.go.configure(state='normal')
+        self.go.configure(text='Convert')
         if last:
             self.last_out = last
             self.open_btn.configure(state='normal')
-        self.write('Done.' if ok else 'Finished, with problems: see the messages above.')
+        if not quiet:
+            self.write('Done.' if ok else 'Finished, with problems: see the messages above.')
 
 
 if __name__ == '__main__':
-    App().mainloop()
+    mp.freeze_support()  # needed for the background process inside the packaged .exe
+    if len(sys.argv) > 1 and sys.argv[1] == '--cli':
+        sys.argv = [sys.argv[0]] + sys.argv[2:]
+        conv.main()
+    else:
+        App().mainloop()
