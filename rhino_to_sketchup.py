@@ -43,8 +43,14 @@ UNIT_INFO = {  # UnitSystem value -> (name, metres)
 UNIT_BY_NAME = {v[0]: v for v in UNIT_INFO.values()}
 
 
+_log_sink = None  # the window app sets this to show progress in its log box
+
+
 def log(msg):
-    print(msg, flush=True)
+    if _log_sink:
+        _log_sink(msg)
+    else:
+        print(msg, flush=True)
 
 
 def rgb(c):
@@ -476,7 +482,7 @@ def convert(path, args):
 
     log('  %d objects meshed, %d triangles, %d blocks, %d layers' % (s['meshed'], s['tris'], s['blocks'], model['layerCount']))
     if s['hiddenSkipped']:
-        log('  %d hidden objects skipped (use --hidden to include them)' % s['hiddenSkipped'])
+        log('  %d hidden objects skipped (tick "Include hidden" or use --hidden to include them)' % s['hiddenSkipped'])
     if s['noMesh']:
         log('  %d surfaces had no render mesh saved in the file and were left out.' % s['noMesh'])
         log('    Fix: open the file in Rhino, run Mesh or shade the viewport, then save normally (not "Save small").')
