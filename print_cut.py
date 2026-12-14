@@ -139,7 +139,17 @@ def _records(tris):
     return rec
 
 
-def cut(model, out_dir, base, build, log, info=None, close=True):
+def _piece_on_bed(T, build):
+    """Lay one cut piece (triangle soup) flat on its biggest flat side, sitting on z = 0 at the
+    origin. If lying flat would not fit the printer, keep its turn and just set it on the bed."""
+    P = T.reshape(-1, 3)
+    Q = lay_flat(P, np.arange(len(P)).reshape(-1, 3), build)
+    if np.any(Q.max(0) > np.asarray(build, float) + 1e-6):
+        Q = P - P.min(0)
+    return Q.reshape(-1, 3, 3)
+
+
+def cut(model, out_dir, base, build, log, info=None, close=True, flat=False):
     to_mm = model['unit']['meters'] / 0.001
     if info is None:
         info = report(model, log, build)
@@ -236,9 +246,12 @@ def cut(model, out_dir, base, build, log, info=None, close=True):
     pieces = []
     for cell in sorted(tmp, key=lambda c: (c[2], c[1], c[0])):
         part = tmp[cell]
-        if close:  # make cap and side corners meet exactly
-            rec = np.fromfile(part, dtype=STL_REC)
-            T = fix_t_junctions(rec['v'].astype(np.float64))
+        if close or flat:
+            T = np.fromfile(part, dtype=STL_REC)['v'].astype(np.float64)
+            if close:  # make cap and side corners meet exactly
+                T = fix_t_junctions(T)
+            if flat and len(T):  # each piece on the bed on its own biggest flat side
+                T = _piece_on_bed(T, build)
             _records(T).tofile(part)
         count = os.path.getsize(part) // STL_REC.itemsize
         stl = part[:-5] + '.stl'
@@ -260,8 +273,12 @@ def cut(model, out_dir, base, build, log, info=None, close=True):
                  % (size[0], size[1], size[2], build[0], build[1], build[2], n[0], n[1], n[2],
                     size[0] / n[0], size[1] / n[1], size[2] / n[2]))
         fh.write('X = left to right, Y = front to back, Z = bottom to top (1 = first).\n')
-        fh.write('Each piece keeps its real position, so loading them all into the slicer\n'
-                 'together without moving them shows the whole model assembled.\n\n')
+        if flat:
+            fh.write('Each piece is laid flat on the print bed; the list below says which part of\n'
+                     'the model each one covers, for putting them back together.\n\n')
+        else:
+            fh.write('Each piece keeps its real position, so loading them all into the slicer\n'
+                     'together without moving them shows the whole model assembled.\n\n')
         fh.write('%-40s %-12s %s\n' % ('piece', 'triangles', 'covers (mm from the model corner)'))
         for cell, stl, count in pieces:
             rng = []
@@ -365,7 +382,8 @@ def write_parts(model, out_dir, base, mode, build, log, flat=False, close=True):
             tris = _write_stl(one, 1.0, os.path.join(folder, name + '.stl'), 'Rhino File Convertor part ' + name)
             rows.append((name + '.stl', layer, size, 'fits the printer' if build else '', tris))
         else:
-            pieces = cut({'groups': one, 'unit': MM, 'lines': []}, folder, name, build, lambda m: None, close=close)
+            pieces = cut({'groups': one, 'unit': MM, 'lines': []}, folder, name, build, lambda m: None, close=close,
+                         flat=flat)
             if pieces:
                 n_cut += 1
                 rows.append((name + '_3dprint\\', layer, size, 'too big: cut into %d pieces' % len(pieces), sum(p[2] for p in pieces)))
@@ -601,6 +619,17 @@ def lay_flat(P, I, build):
         w, vecs = np.linalg.eigh(np.cov((V - V.mean(0)).T))
         cands.append(vecs[:, 0])
     b = np.array(build, dtype=float)
+    # how much flat surface each choice puts on the bed: the biggest flat side wins; only
+    # choices nearly as flat are then compared on piece count (a wall must lie down, not
+    # stand on its edge just because that fits in fewer pieces)
+    flat = []
+    for d in cands:
+        nd = np.linalg.norm(d)
+        flat.append(float(area[(un @ (np.asarray(d, float) / nd)) > 0.985].sum()) if nd > 1e-9 else 0.0)
+    total = float(area.sum())
+    top = max(flat) if flat else 0.0
+    if top >= 0.05 * total:  # has real flat sides
+        cands = [d for d, f in zip(cands, flat) if f >= 0.8 * top]
     best = None
     for d in cands:
         if np.linalg.norm(d) < 1e-9:
@@ -750,6 +779,110 @@ def _area(P, I):
     return 0.5 * np.linalg.norm(np.cross(P[I[:, 1]] - P[I[:, 0]], P[I[:, 2]] - P[I[:, 0]]), axis=1).sum()
 
 
+def _loop_info(P, loop):
+    L = P[loop]
+    seg = np.linalg.norm(np.roll(L, -1, 0) - L, axis=1)
+    per = float(seg.sum())
+    c = (L * (seg + np.roll(seg, 1))[:, None]).sum(0) / max(2 * per, 1e-30)  # centre along the outline
+    nrm = np.cross(L, np.roll(L, -1, 0)).sum(0)  # loop area direction (Newell)
+    na = np.linalg.norm(nrm)
+    return L, seg, per, c, (nrm / na if na > 0 else nrm), na / 2
+
+
+def _loft(P, A, B):
+    """Triangles joining loop A to loop B (index lists, B already lined up with A's start and
+    direction): a strip around the outline, walking both by distance along them."""
+    def params(loop):
+        L = P[loop]
+        seg = np.linalg.norm(np.roll(L, -1, 0) - L, axis=1)
+        u = np.concatenate([[0], np.cumsum(seg)])
+        return u / max(u[-1], 1e-30)
+    ua, ub = params(A), params(B)
+    na, nb = len(A), len(B)
+    i = j = 0
+    tris = []
+    while i < na or j < nb:
+        if j >= nb or (i < na and ua[i + 1] <= ub[j + 1]):
+            tris.append((A[i % na], A[(i + 1) % na], B[j % nb]))
+            i += 1
+        else:
+            tris.append((A[i % na], B[(j + 1) % nb], B[j % nb]))
+            j += 1
+    return np.array(tris, dtype=np.int64)
+
+
+def _join_sheet_pairs(P, sheets, t):
+    """Find sheets that are the two skins of one thick object (same outline, facing each other,
+    a gap smaller than the outline) and join them into one closed solid. Returns the joined
+    triangle arrays; _join_sheet_pairs.used holds the sheet numbers that were used."""
+    _join_sheet_pairs.used = set()
+    info = []
+    for k, (C, loops) in enumerate(sheets):
+        if loops and len(loops) == 1 and len(loops[0]) >= 3:
+            L, seg, per, c, nrm, area = _loop_info(P, loops[0])
+            info.append((k, loops[0], L, per, c, nrm, area))
+    out = []
+    if len(info) < 2:
+        return out
+    cand = []
+    for x in range(len(info)):
+        for y in range(x + 1, len(info)):
+            ka, la, La, pa, ca, na, aa = info[x]
+            kb, lb, Lb, pb, cb, nb, ab = info[y]
+            if abs(pa - pb) > 0.15 * max(pa, pb) or abs(float(na @ nb)) < 0.9:
+                continue
+            gap = float(np.linalg.norm(cb - ca))
+            size = np.sqrt(max(aa, ab))
+            if gap <= t * 0.5 or gap > 0.6 * size:
+                continue
+            cand.append((gap, x, y))
+    cand.sort()
+    taken = set()
+    for gap, x, y in cand:
+        if x in taken or y in taken:
+            continue
+        ka, la, La, pa, ca, _, _ = info[x]
+        kb, lb, Lb, pb, cb, _, _ = info[y]
+        # line B up with A: same start corner (after removing the gap), same direction
+        best = None
+        for lbb in (lb, lb[::-1]):
+            Lbb = P[lbb]
+            j0 = int(np.argmin(np.linalg.norm((Lbb - cb) - (La[0] - ca), axis=1)))
+            B = list(lbb[j0:]) + list(lbb[:j0])
+            # compare the two outlines at matching distances along them
+            def sample(L, m=48):
+                seg = np.linalg.norm(np.roll(L, -1, 0) - L, axis=1)
+                u = np.concatenate([[0], np.cumsum(seg)])
+                q = np.linspace(0, u[-1], m, endpoint=False)
+                idx = np.clip(np.searchsorted(u, q, 'right') - 1, 0, len(L) - 1)
+                f = ((q - u[idx]) / np.maximum(seg[idx], 1e-30))[:, None]
+                return L[idx] + (np.roll(L, -1, 0)[idx] - L[idx]) * f
+            err = float(np.mean(np.linalg.norm((sample(La) - ca) - (sample(P[B]) - cb), axis=1)))
+            if best is None or err < best[0]:
+                best = (err, B)
+        if best[0] > 0.1 * max(pa, pb) / 4:
+            continue
+        side = _loft(P, list(la), best[1])
+        C = np.concatenate([sheets[ka][0], sheets[kb][0], side])
+        a = C.reshape(-1)
+        b = C[:, [1, 2, 0]].reshape(-1)
+        nn = len(P)
+        _, cnt = np.unique(np.minimum(a, b) * nn + np.maximum(a, b), return_counts=True)
+        if not np.all(cnt == 2):
+            continue
+        if len(C) <= 300000:
+            C = _orient_consistent(C)
+        vol = _volume(P, C)
+        if abs(vol) < 1e-12:
+            continue
+        if vol < 0:
+            C = C[:, ::-1]
+        out.append(C)
+        taken.update((x, y))
+        _join_sheet_pairs.used.update((ka, kb))
+    return out
+
+
 def solidify_mesh(P, I, t, tol):
     """Make every connected piece a closed solid:
       - already closed: kept, turned outward if it was inside-out;
@@ -765,6 +898,7 @@ def solidify_mesh(P, I, t, tol):
     order = np.argsort(tlab, kind='stable')
     cuts = np.flatnonzero(np.diff(tlab[order])) + 1
     newP, newI, base = [P], [], len(P)
+    sheets = []
     for blk in np.split(order, cuts):
         C = I[blk].astype(np.int64)
         loops = None
@@ -785,6 +919,7 @@ def solidify_mesh(P, I, t, tol):
         if np.all(cnt <= 2):  # a clean surface with holes: try to fill them
             C2 = _orient_consistent(C) if len(C) <= 300000 else C
             loops = _boundary_loops(C2)
+            C = C2
         if loops:
             caps, extra = [], []
             for loop in loops:
@@ -809,7 +944,16 @@ def solidify_mesh(P, I, t, tol):
                 newI.append(closed)
                 counts['filled'] += 1
                 continue
-        # a sheet (or a surface too tangled to fill): give it thickness
+        # a sheet (or a surface too tangled to fill): first see if it faces a partner sheet
+        sheets.append((C, loops))
+    # front and back skins of one wall (no side faces): join their edges and fill between them
+    joined = _join_sheet_pairs(P, sheets, t)
+    for C in joined:
+        newI.append(C)
+        counts['filled'] += 1
+    for k, (C, _) in enumerate(sheets):
+        if k in _join_sheet_pairs.used:
+            continue
         used, local = np.unique(C, return_inverse=True)
         tp, ti, _ = thicken_mesh(P[used], local.reshape(-1, 3), t, tol)
         newP.append(tp)

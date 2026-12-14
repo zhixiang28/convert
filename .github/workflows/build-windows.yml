@@ -59,6 +59,8 @@ jobs:
               data = open(s, 'rb').read()
               n = struct.unpack('<I', data[80:84])[0]
               assert n >= 12, '%s has only %d triangles: not a closed solid' % (s, n)
+          subprocess.run([exe, '--cli', 't.3dm', '--formats', 'stl', '--each', 'layer', '--out', 'exeeach'], timeout=300)
+          assert os.path.getsize(os.path.join('exeeach', 't_layers', 'Default.stl')) > 84, 'one file per layer failed'
           print('packaged app converted, split and cut OK')
 
       - name: Build installer (per-user, no admin)

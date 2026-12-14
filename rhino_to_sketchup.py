@@ -533,10 +533,60 @@ def _out_dir(path, args):
     return d
 
 
+def _write_formats(model, fmts, scale, meta, out_dir, base):
+    written = []
+    if 'dae' in fmts:
+        p = os.path.join(out_dir, base + '.dae')
+        write_dae(model, scale, meta, p)
+        written.append(p)
+    if 'obj' in fmts:
+        p, m = os.path.join(out_dir, base + '.obj'), os.path.join(out_dir, base + '.mtl')
+        write_obj(model, scale, meta, p, m)
+        written += [p, m]
+    if 'stl' in fmts:
+        p = os.path.join(out_dir, base + '.stl')
+        write_stl(model, scale, p)
+        written.append(p)
+    return written
+
+
+def _convert_each(model, each, fmts, scale, meta, out_dir, base, out_u):
+    """One output file (per format) for each Rhino layer, or each Rhino object."""
+    import print_cut
+    parts = {}
+    for g in model['groups']:
+        parts.setdefault(g.part if each == 'object' else g.layer, ([], []))[0].append(g)
+    for g in model['lines']:
+        parts.setdefault(getattr(g, 'part', None) if each == 'object' else g.layer, ([], []))[1].append(g)
+    folder = os.path.join(out_dir, base + ('_objects' if each == 'object' else '_layers'))
+    os.makedirs(folder, exist_ok=True)
+    log('  Saving %d %s, one file each, to %s' % (len(parts), 'objects' if each == 'object' else 'layers', folder))
+    used, n, total = set(), 0, 0
+    for key in sorted(parts, key=lambda k: str(k)):
+        gs, ls = parts[key]
+        layer = (gs or ls)[0].layer
+        if each == 'object' and isinstance(key, tuple):
+            idx, oname = key
+            leaf = layer.split('::')[-1]
+            name = print_cut._safe('%s_%s' % (leaf, oname) if oname else '%s_%d' % (leaf, idx + 1), used)
+        else:
+            name = print_cut._safe(layer.replace('::', ' - '), used)
+        sub = dict(model, groups=gs, lines=ls)
+        written = _write_formats(sub, fmts, scale, dict(meta, name=name), folder, name)
+        n += 1
+        total += sum(os.path.getsize(p) for p in written)
+        if n % 100 == 0:
+            log('  saved %d / %d' % (n, len(parts)))
+    log('  wrote %d files per format (%s in all)' % (n, '%.1f MB' % (total / 1e6)))
+    log('  units: %s' % out_u['name'])
+    return n > 0
+
+
 def convert(path, args):
     """Step 1: .3dm -> DAE / OBJ / STL."""
     log('Converting %s (%s)' % (path, mb(path)))
-    model = _load(path, args)
+    each = getattr(args, 'each', None)
+    model = _load(path, args, by_object=(each == 'object'))
     if not model['groups'] and not model['lines']:
         log('  No 3D geometry was found to convert.')
         return False
@@ -554,6 +604,8 @@ def convert(path, args):
     print_cut.report(model, log, (250, 250, 250), grid=False)
 
     fmts = [f.strip().lower() for f in args.formats.split(',') if f.strip()]
+    if each:
+        return _convert_each(model, each, fmts, scale, meta, out_dir, base, out_u)
     written = []
     if 'dae' in fmts:
         p = os.path.join(out_dir, base + '.dae')
@@ -605,7 +657,7 @@ def make_print(path, args):
                                          close=bool(solid)))
     build = build or (250, 250, 250)
     log('  Cutting the whole model into pieces that fit %g x %g x %g mm...' % tuple(build))
-    return bool(print_cut.cut(model, out_dir, base, build, log, close=bool(solid)))
+    return bool(print_cut.cut(model, out_dir, base, build, log, close=bool(solid), flat=getattr(args, 'flat', False)))
 
 
 def parse_size(text):
@@ -630,6 +682,8 @@ def main():
     ap.add_argument('--layers', type=lambda t: [x.strip() for x in t.split(';') if x.strip()], metavar='"A;B::C"',
                     help='only convert these Rhino layers (full paths, separated by ;). A parent layer includes its sub-layers. '
                          'Use --list-layers to see them.')
+    ap.add_argument('--each', choices=['layer', 'object'],
+                    help='Convert step: write one file per Rhino layer, or per Rhino object, into a folder.')
     ap.add_argument('--parts', choices=['object', 'layer'], dest='split',
                     help='3D print step: one STL per Rhino object (for an STL: per separate piece) or per layer, '
                          'actual size in mm. With --cut, parts bigger than that size are cut into pieces that fit.')

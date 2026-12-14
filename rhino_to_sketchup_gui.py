@@ -239,6 +239,13 @@ class App(tk.Tk):
         ttk.Label(r, text='Units:').pack(side='left')
         self.v_units = tk.StringVar(value=UNITS[0])
         ttk.Combobox(r, textvariable=self.v_units, values=UNITS, state='readonly', width=22).pack(side='left', padx=8)
+        r = ttk.Frame(f)
+        r.pack(fill='x', padx=8, pady=(4, 0))
+        ttk.Label(r, text='Files:').pack(side='left')
+        self.v_each = tk.StringVar(value='')
+        for val, text in (('', 'One file for the whole model'), ('layer', 'One file per Rhino layer'),
+                          ('object', 'One file per Rhino object')):
+            ttk.Radiobutton(r, text=text, value=val, variable=self.v_each).pack(side='left', padx=(8, 0))
         self.v_hidden = tk.BooleanVar(value=False)
         self.v_curves = tk.BooleanVar(value=False)
         ttk.Checkbutton(f, text='Include hidden objects and hidden layers', variable=self.v_hidden).pack(anchor='w', padx=8, pady=(4, 0))
@@ -280,11 +287,9 @@ class App(tk.Tk):
         ttk.Entry(r, textvariable=self.v_thick, width=4, justify='center').pack(side='left', padx=4)
         ttk.Label(r, text='mm thick').pack(side='left')
         self.v_flat = tk.BooleanVar(value=True)
-        self.flat_box = ttk.Checkbutton(f, text='Lay each part flat before cutting (fewest pieces, lowest height)',
+        self.flat_box = ttk.Checkbutton(f, text='Lay flat on the bed: each part before cutting, and every cut piece',
                                         variable=self.v_flat)
         self.flat_box.pack(anchor='w', padx=8, pady=(0, 8))
-        self.v_split.trace_add('write', lambda *a: self.flat_box.configure(
-            state='disabled' if self.v_split.get() == 'grid' else 'normal'))
         self.go_print = ttk.Button(t2, text='Make 3D print files', command=lambda: self.go_or_stop('print'))
         self.go_print.pack(anchor='w', padx=10, pady=(4, 10), ipadx=16, ipady=4)
 
@@ -425,7 +430,8 @@ class App(tk.Tk):
                 return
             u = self.v_units.get()
             args = argparse.Namespace(formats=','.join(fmts), units='auto' if u == UNITS[0] else u, layers=layers,
-                                      hidden=self.v_hidden.get(), curves=self.v_curves.get(), subd=2, out=self.out_dir)
+                                      hidden=self.v_hidden.get(), curves=self.v_curves.get(), subd=2, out=self.out_dir,
+                                      each=self.v_each.get() or None)
         else:
             files = list(self.print_files.files)
             if not files:
@@ -450,7 +456,7 @@ class App(tk.Tk):
             split = self.v_split.get()
             args = argparse.Namespace(split=None if split == 'grid' else split, cut=cut, layers=layers,
                                       hidden=self.v_hidden_p.get(), curves=False, subd=2, out=self.out_dir,
-                                      solid=solid, flat=self.v_flat.get() and split != 'grid')
+                                      solid=solid, flat=self.v_flat.get())
         self.busy = kind
         self.set_buttons()
         self.open_btn.configure(state='disabled')
