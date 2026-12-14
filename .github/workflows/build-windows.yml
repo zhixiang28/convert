@@ -61,6 +61,11 @@ jobs:
               assert n >= 12, '%s has only %d triangles: not a closed solid' % (s, n)
           subprocess.run([exe, '--cli', 't.3dm', '--formats', 'stl', '--each', 'layer', '--out', 'exeeach'], timeout=300)
           assert os.path.getsize(os.path.join('exeeach', 't_layers', 'Default.stl')) > 84, 'one file per layer failed'
+          subprocess.run([exe, '--cli', 't.3dm', '--formats', '3mf', '--out', 'exe3mf'], timeout=300)
+          subprocess.run([exe, '--cli', 't.3dm', '--parts', 'object', '--as3mf', '--solid', '0.1', '--flat', '--out', 'exe3mf'], timeout=300)
+          import zipfile
+          for f in (os.path.join('exe3mf', 't.3mf'), os.path.join('exe3mf', 't_3mf', 'Default_1.3mf')):
+              assert b'<triangle' in zipfile.ZipFile(f).read('3D/3dmodel.model'), f + ': 3MF export failed'
           print('packaged app converted, split and cut OK')
 
       - name: Build installer (per-user, no admin)

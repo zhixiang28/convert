@@ -476,6 +476,79 @@ def write_obj(model, scale, meta, obj_path, mtl_path):
             off += g.nverts
 
 
+def write_3mf(model, scale, meta, path):
+    """3MF (millimetres): one object made of parts, one part per Rhino object (or layer), each at
+    its real position. A slicer opens it assembled; split it there into objects or parts."""
+    import io
+    import zipfile
+    from xml.sax.saxutils import quoteattr
+    parts = {}
+    for g in model['groups']:
+        if len(g.idx):
+            parts.setdefault(g.part if g.part is not None else g.layer, []).append(g)
+    keys = sorted(parts, key=lambda k: (parts[k][0].layer, str(k)))
+    mats = list(model['materials'])
+    mat_ix = {k: i for i, k in enumerate(mats)}
+    with zipfile.ZipFile(path, 'w', zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr('[Content_Types].xml',
+                    '<?xml version="1.0" encoding="UTF-8"?>\n<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+                    '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+                    '<Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/></Types>')
+        zf.writestr('_rels/.rels',
+                    '<?xml version="1.0" encoding="UTF-8"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                    '<Relationship Target="/3D/3dmodel.model" Id="rel0" '
+                    'Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/></Relationships>')
+        with zf.open('3D/3dmodel.model', 'w', force_zip64=True) as raw:
+            fh = io.TextIOWrapper(raw, encoding='utf-8', newline='\n')
+            fh.write('<?xml version="1.0" encoding="UTF-8"?>\n'
+                     '<model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">\n'
+                     '<metadata name="Title">%s</metadata>\n<metadata name="Application">Rhino File Convertor</metadata>\n'
+                     '<resources>\n' % meta['name'].replace('&', '&amp;').replace('<', '&lt;'))
+            if mats:
+                fh.write('<basematerials id="1">\n')
+                for k in mats:
+                    m = model['materials'][k]
+                    fh.write('<base name=%s displaycolor="#%02X%02X%02X%02X"/>\n' % (
+                        quoteattr(m['name']), *m['color'], int(round(255 * m['alpha']))))
+                fh.write('</basematerials>\n')
+            ids = []
+            for n, key in enumerate(keys):
+                gs = parts[key]
+                oid = n + 2
+                ids.append(oid)
+                if isinstance(key, tuple):
+                    idx, oname = key
+                    name = '%s %s' % (gs[0].layer.split('::')[-1], oname or idx + 1)
+                else:
+                    name = str(key).replace('::', ' - ')
+                fh.write('<object id="%d" type="model" name=%s%s>\n<mesh>\n<vertices>\n' % (
+                    oid, quoteattr(name), (' pid="1" pindex="%d"' % mat_ix[gs[0].mat]) if gs[0].mat in mat_ix else ''))
+                for g in gs:
+                    P = g.pos if not hasattr(g.pos, 'reshape') else g.pos.reshape(-1)
+                    for s0 in range(0, len(P), 90000):
+                        c = P[s0:s0 + 90000]
+                        c = c.tolist()
+                        fh.write(''.join('<vertex x="%.4f" y="%.4f" z="%.4f"/>\n' % (c[i] * scale, c[i + 1] * scale, c[i + 2] * scale)
+                                         for i in range(0, len(c), 3)))
+                fh.write('</vertices>\n<triangles>\n')
+                off = 0
+                for g in gs:
+                    I = g.idx if not hasattr(g.idx, 'reshape') else g.idx.reshape(-1)
+                    for s0 in range(0, len(I), 90000):
+                        c = I[s0:s0 + 90000]
+                        c = c.tolist()
+                        fh.write(''.join('<triangle v1="%d" v2="%d" v3="%d"/>\n' % (c[i] + off, c[i + 1] + off, c[i + 2] + off)
+                                         for i in range(0, len(c), 3)))
+                    off += g.nverts
+                fh.write('</triangles>\n</mesh>\n</object>\n')
+            whole = len(keys) + 2
+            fh.write('<object id="%d" type="model" name=%s>\n<components>\n' % (whole, quoteattr(meta['name'])))
+            fh.write(''.join('<component objectid="%d"/>\n' % i for i in ids))
+            fh.write('</components>\n</object>\n</resources>\n<build>\n<item objectid="%d"/>\n</build>\n</model>\n' % whole)
+            fh.flush()
+            fh.detach()
+
+
 def write_stl(model, scale, path):
     n = sum(len(g.idx) // 3 for g in model['groups'])
     pack = struct.Struct('<12fH').pack
@@ -547,6 +620,10 @@ def _write_formats(model, fmts, scale, meta, out_dir, base):
         p = os.path.join(out_dir, base + '.stl')
         write_stl(model, scale, p)
         written.append(p)
+    if '3mf' in fmts:  # 3MF is always millimetres (what slicers expect)
+        p = os.path.join(out_dir, base + '.3mf')
+        write_3mf(model, model['unit']['meters'] / 0.001, meta, p)
+        written.append(p)
     return written
 
 
@@ -586,7 +663,9 @@ def convert(path, args):
     """Step 1: .3dm -> DAE / OBJ / STL."""
     log('Converting %s (%s)' % (path, mb(path)))
     each = getattr(args, 'each', None)
-    model = _load(path, args, by_object=(each == 'object'))
+    fmts = [f.strip().lower() for f in args.formats.split(',') if f.strip()]
+    # 3MF keeps each Rhino object as its own part, so it can be split in the slicer
+    model = _load(path, args, by_object=(each == 'object' or '3mf' in fmts))
     if not model['groups'] and not model['lines']:
         log('  No 3D geometry was found to convert.')
         return False
@@ -603,27 +682,61 @@ def convert(path, args):
     import print_cut  # numpy is only needed from here on
     print_cut.report(model, log, (250, 250, 250), grid=False)
 
-    fmts = [f.strip().lower() for f in args.formats.split(',') if f.strip()]
     if each:
         return _convert_each(model, each, fmts, scale, meta, out_dir, base, out_u)
-    written = []
-    if 'dae' in fmts:
-        p = os.path.join(out_dir, base + '.dae')
-        write_dae(model, scale, meta, p)
-        written.append(p)
-    if 'obj' in fmts:
-        p, m = os.path.join(out_dir, base + '.obj'), os.path.join(out_dir, base + '.mtl')
-        write_obj(model, scale, meta, p, m)
-        written += [p, m]
-    if 'stl' in fmts:
-        p = os.path.join(out_dir, base + '.stl')
-        write_stl(model, scale, p)
-        written.append(p)
+    written = _write_formats(model, fmts, scale, meta, out_dir, base)
     for p in written:
         log('  wrote %s (%s)' % (p, mb(p)))
     if written:
         log('  units: %s' % out_u['name'])
     return bool(written)
+
+
+def _print_3mf(model, out_dir, base, split, flat, build):
+    """One 3MF per part (split 'object' or 'layer'; None: the whole model in one 3MF), not cut.
+    Each Rhino object is its own part inside the 3MF. flat: lay each file's contents flat."""
+    import numpy as np
+    import print_cut
+    to_mm = model['unit']['meters'] / 0.001
+    files = {}
+    for g in model['groups']:
+        key = g.part if split == 'object' else (g.layer if split == 'layer' else base)
+        files.setdefault(key, []).append(g)
+    folder = os.path.join(out_dir, base + '_3mf')
+    os.makedirs(folder, exist_ok=True)
+    log('  Saving %d 3MF file%s (not cut; split or cut them in the slicer)%s...'
+        % (len(files), '' if len(files) == 1 else 's', ', laid flat' if flat else ''))
+    used, big = set(), 0
+    for key in sorted(files, key=str):
+        gs = files[key]
+        Ps = [np.asarray(g.pos, dtype=np.float64).reshape(-1, 3) * to_mm for g in gs]
+        Is = [np.asarray(g.idx, dtype=np.int64).reshape(-1, 3) for g in gs]
+        if flat:
+            offs = np.cumsum([0] + [len(P) for P in Ps])
+            allP = print_cut.lay_flat(np.concatenate(Ps), np.concatenate([I + o for I, o in zip(Is, offs)]), build)
+            Ps = [allP[offs[k]:offs[k + 1]] for k in range(len(Ps))]
+        out = []
+        for g, P, I in zip(gs, Ps, Is):
+            ng = print_cut._Group(g.layer, P.reshape(-1), I.astype(np.uint32), part=g.part)
+            ng.mat = g.mat
+            out.append(ng)
+        allP = np.concatenate(Ps)
+        if not print_cut._fits(allP.max(0) - allP.min(0), build):
+            big += 1
+        if split == 'object' and isinstance(key, tuple):
+            idx, oname = key
+            leaf = gs[0].layer.split('::')[-1]
+            name = print_cut._safe('%s_%s' % (leaf, oname) if oname else '%s_%d' % (leaf, idx + 1), used)
+        elif split == 'layer':
+            name = print_cut._safe(gs[0].layer.replace('::', ' - '), used)
+        else:
+            name = print_cut._safe(base, used)
+        sub = dict(model, groups=out, lines=[])
+        write_3mf(sub, 1.0, {'name': name}, os.path.join(folder, name + '.3mf'))
+    log('  %d 3MF file%s saved to %s' % (len(files), '' if len(files) == 1 else 's', folder))
+    if big:
+        log('  %d of them are bigger than %g x %g x %g mm: use the slicer\'s Cut tool on those.' % ((big,) + tuple(build)))
+    return True
 
 
 def make_print(path, args):
@@ -638,7 +751,7 @@ def make_print(path, args):
         if split == 'layer':
             split = 'object'  # an STL has no layers: it is one part, or its separate pieces
     else:
-        model = _load(path, args, by_object=split == 'object')
+        model = _load(path, args, by_object=split == 'object' or getattr(args, 'as3mf', False))
     model['lines'] = []  # printers need surfaces only
     if not model['groups']:
         log('  No 3D surfaces were found.')
@@ -651,6 +764,9 @@ def make_print(path, args):
     if solid:
         log('  Making every part a closed solid (filling holes; single surfaces get %g mm)...' % solid)
         print_cut.make_solid(model, solid, log)
+    if getattr(args, 'as3mf', False):  # no cutting: whole parts in 3MF, to split or cut in the slicer
+        print_cut.report(model, log, build or (250, 250, 250), grid=False)
+        return _print_3mf(model, out_dir, base, split, getattr(args, 'flat', False), build or (250, 250, 250))
     if split:
         print_cut.report(model, log, build or (250, 250, 250), grid=False)
         return bool(print_cut.write_parts(model, out_dir, base, split, build, log, flat=getattr(args, 'flat', False),
@@ -673,7 +789,7 @@ def main():
     ap = argparse.ArgumentParser(description='Convert Rhino .3dm files to DAE / OBJ / STL, or (with --parts / --cut) '
                                              'make 3D-print STL files from .3dm or .stl files, on this computer.')
     ap.add_argument('files', nargs='+', help='.3dm files, or .stl files for --parts/--cut (wildcards OK)')
-    ap.add_argument('--formats', default='dae', help='comma list of dae, obj, stl (default: dae)')
+    ap.add_argument('--formats', default='dae', help='comma list of dae, obj, stl, 3mf (default: dae). 3MF is always in mm, one part per Rhino object')
     ap.add_argument('--units', default='auto', choices=['auto'] + sorted(UNIT_BY_NAME), help='output units (default: same as the Rhino file)')
     ap.add_argument('--hidden', action='store_true', help='include hidden objects and hidden layers')
     ap.add_argument('--curves', action='store_true', help='include curves as edges (DAE only)')
@@ -690,6 +806,9 @@ def main():
     ap.add_argument('--solid', type=float, metavar='MM', nargs='?', const=2.0,
                     help='3D print step: make every part a closed solid first. Open objects are closed and filled; '
                          'single surfaces (no volume) are given this thickness in mm (default 2).')
+    ap.add_argument('--as3mf', action='store_true',
+                    help='3D print step: save whole parts as 3MF (one per part, or one for the model) instead of '
+                         'cutting them, to split or cut in the slicer.')
     ap.add_argument('--flat', action='store_true',
                     help='3D print step with --parts: lay each part flat (biggest face down, turned to need the '
                          'fewest pieces) before checking the size and cutting.')
@@ -710,7 +829,7 @@ def main():
                 for name, n, vis in scan_layers(p):
                     log('  %-60s %6d objects%s' % (name, n, '' if vis else '  (hidden)'))
                 continue
-            if args.split or args.cut or p.lower().endswith('.stl'):
+            if args.split or args.cut or args.as3mf or p.lower().endswith('.stl'):
                 ok = make_print(p, args) and ok
             else:
                 ok = convert(p, args) and ok

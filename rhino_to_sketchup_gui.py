@@ -234,6 +234,8 @@ class App(tk.Tk):
         ttk.Checkbutton(r, text='OBJ (+ .mtl)', variable=self.v_obj).pack(side='left', padx=(8, 0))
         ttk.Checkbutton(r, text='DAE (SketchUp COLLADA)', variable=self.v_dae).pack(side='left', padx=(8, 0))
         ttk.Checkbutton(r, text='STL', variable=self.v_stl).pack(side='left', padx=(8, 0))
+        self.v_3mf = tk.BooleanVar(value=False)
+        ttk.Checkbutton(r, text='3MF (each object a part)', variable=self.v_3mf).pack(side='left', padx=(8, 0))
         r = ttk.Frame(f)
         r.pack(fill='x', padx=8, pady=2)
         ttk.Label(r, text='Units:').pack(side='left')
@@ -289,7 +291,10 @@ class App(tk.Tk):
         self.v_flat = tk.BooleanVar(value=True)
         self.flat_box = ttk.Checkbutton(f, text='Lay flat on the bed: each part before cutting, and every cut piece',
                                         variable=self.v_flat)
-        self.flat_box.pack(anchor='w', padx=8, pady=(0, 8))
+        self.flat_box.pack(anchor='w', padx=8, pady=(0, 4))
+        self.v_as3mf = tk.BooleanVar(value=False)
+        ttk.Checkbutton(f, text="Don't cut: save each part whole as a 3MF (each Rhino object a part), to split or cut in the slicer",
+                        variable=self.v_as3mf).pack(anchor='w', padx=8, pady=(0, 8))
         self.go_print = ttk.Button(t2, text='Make 3D print files', command=lambda: self.go_or_stop('print'))
         self.go_print.pack(anchor='w', padx=10, pady=(4, 10), ipadx=16, ipady=4)
 
@@ -424,7 +429,7 @@ class App(tk.Tk):
             if not files:
                 messagebox.showinfo(APP, 'Add at least one .3dm file first.')
                 return
-            fmts = [n for n, v in (('obj', self.v_obj), ('dae', self.v_dae), ('stl', self.v_stl)) if v.get()]
+            fmts = [n for n, v in (('obj', self.v_obj), ('dae', self.v_dae), ('stl', self.v_stl), ('3mf', self.v_3mf)) if v.get()]
             if not fmts:
                 messagebox.showinfo(APP, 'Tick at least one format.')
                 return
@@ -456,7 +461,7 @@ class App(tk.Tk):
             split = self.v_split.get()
             args = argparse.Namespace(split=None if split == 'grid' else split, cut=cut, layers=layers,
                                       hidden=self.v_hidden_p.get(), curves=False, subd=2, out=self.out_dir,
-                                      solid=solid, flat=self.v_flat.get())
+                                      solid=solid, flat=self.v_flat.get(), as3mf=self.v_as3mf.get())
         self.busy = kind
         self.set_buttons()
         self.open_btn.configure(state='disabled')
