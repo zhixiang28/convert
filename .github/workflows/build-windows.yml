@@ -75,3 +75,4 @@ jobs:
           gh release edit windows-app --title "Rhino File Convertor - Windows app" --notes "RhinoFileConvertor-Setup.exe installs for your user only (no admin needed). RhinoFileConvertor.exe runs without installing."
           gh release upload windows-app dist/RhinoFileConvertor-Setup.exe dist/RhinoFileConvertor.exe --clobber
           foreach ($old in 'RhinoToSketchUp-Setup.exe', 'RhinoToSketchUp.exe') { gh release delete-asset windows-app $old -y 2>$null }
+          exit 0  # the old files are usually already gone; that is fine
