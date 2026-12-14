@@ -83,7 +83,7 @@ class Group:
         return len(self.pos) // 3
 
 
-def read_model(path, hidden=False, curves=False, subd_level=2, curve_segs=32):
+def open_doc(path):
     size = os.path.getsize(path)
     if size == 0:
         raise ValueError('The file is empty (0 bytes). If it lives in OneDrive/Dropbox/iCloud, make sure it is fully downloaded.')
@@ -92,12 +92,34 @@ def read_model(path, hidden=False, curves=False, subd_level=2, curve_segs=32):
     if not head.startswith(b'3D Geometry File Format'):
         raise ValueError('This is not a Rhino .3dm file: it does not start with the Rhino header.')
     ver = head[24:32].decode('latin1').strip()
-
-    t = time.time()
     doc = rh.File3dm.Read(path)
     if doc is None:
         raise ValueError('The Rhino reader could not open this file (Rhino file version %s). '
                          'It may be damaged or cut off; try opening it in Rhino and using Save As.' % ver)
+    return doc, ver
+
+
+def layer_names(doc):
+    return [l.FullPath or l.Name or 'Layer %d' % i for i, l in enumerate(doc.Layers)]
+
+
+def scan_layers(path):
+    """List the file's layers for choosing parts: [(name, objects on it, visible)]."""
+    doc, _ = open_doc(path)
+    names = layer_names(doc)
+    counts = [0] * len(names)
+    for o in doc.Objects:
+        a = o.Attributes
+        if not a.IsInstanceDefinitionObject and 0 <= a.LayerIndex < len(names):
+            counts[a.LayerIndex] += 1
+    return [(n, counts[i], l.IsVisible) for i, (n, l) in enumerate(zip(names, doc.Layers))]
+
+
+def read_model(path, hidden=False, curves=False, subd_level=2, curve_segs=32, only_layers=None, exact=False):
+    """only_layers: set of layer full paths to convert (None = all layers). A parent
+    includes its sub-layers unless exact (the window app lists every layer itself)."""
+    t = time.time()
+    doc, ver = open_doc(path)
     log('  read in %.1fs (Rhino file version %s)' % (time.time() - t, ver))
 
     unit_val = enum_val(doc.Settings.ModelUnitSystem)
@@ -110,6 +132,13 @@ def read_model(path, hidden=False, curves=False, subd_level=2, curve_segs=32):
     hidden_paths = [l['name'] for l in layers if not l['visible']]
     for l in layers:
         l['hidden'] = any(l['name'] == p or l['name'].startswith(p + '::') for p in hidden_paths)
+        # choosing a parent layer includes its sub-layers
+        l['chosen'] = only_layers is None or l['name'] in only_layers or (
+            not exact and any(l['name'].startswith(p + '::') for p in only_layers))
+    if only_layers is not None:
+        unknown = [p for p in only_layers if not any(l['name'] == p or l['name'].startswith(p + '::') for l in layers)]
+        if unknown:
+            log('  these chosen layers are not in this file: %s' % ', '.join(sorted(unknown)))
 
     mats = []
     for i, m in enumerate(doc.Materials):
@@ -122,7 +151,7 @@ def read_model(path, hidden=False, curves=False, subd_level=2, curve_segs=32):
     groups = {}       # (layer, mat) -> Group
     line_groups = {}  # layer -> Group (idx holds segment pairs)
     mat_table = {}    # key -> {name, color, alpha}
-    stats = {'meshed': 0, 'curves': 0, 'skipped': {}, 'noMesh': 0, 'hiddenSkipped': 0,
+    stats = {'meshed': 0, 'curves': 0, 'skipped': {}, 'noMesh': 0, 'hiddenSkipped': 0, 'notChosen': 0,
              'blocks': 0, 'tris': 0, 'verts': 0}
 
     def skip(why):
@@ -219,7 +248,14 @@ def read_model(path, hidden=False, curves=False, subd_level=2, curve_segs=32):
         g, a = obj.Geometry, obj.Attributes
         li = a.LayerIndex
         layer = layers[li] if 0 <= li < len(layers) else parent_layer
-        if not hidden and depth == 0 and (not a.Visible or (layer and layer['hidden'])):
+        if depth == 0 and only_layers is not None:
+            if not layer or not layer['chosen']:
+                stats['notChosen'] += 1
+                return
+            if not hidden and not a.Visible:  # a chosen layer is used even if hidden; hidden objects still follow the option
+                stats['hiddenSkipped'] += 1
+                return
+        elif not hidden and depth == 0 and (not a.Visible or (layer and layer['hidden'])):
             stats['hiddenSkipped'] += 1
             return
         lname = layer['name'] if layer else 'Default'
@@ -468,7 +504,11 @@ def mb(path):
 
 def convert(path, args):
     log('Converting %s (%s)' % (path, mb(path)))
-    model = read_model(path, hidden=args.hidden, curves=args.curves, subd_level=args.subd)
+    only, exact = getattr(args, 'layers', None), False
+    if isinstance(only, dict):  # the window app passes an exact choice per file
+        only, exact = only.get(path), True
+    model = read_model(path, hidden=args.hidden, curves=args.curves, subd_level=args.subd,
+                       only_layers=set(only) if only is not None else None, exact=exact)
     s = model['stats']
     if args.units == 'auto':
         out_u = {'name': model['unit']['name'], 'meters': model['unit']['meters']}
@@ -482,6 +522,8 @@ def convert(path, args):
     scale = model['unit']['meters'] / out_u['meters']
 
     log('  %d objects meshed, %d triangles, %d blocks, %d layers' % (s['meshed'], s['tris'], s['blocks'], model['layerCount']))
+    if s['notChosen']:
+        log('  %d objects on layers you did not choose were left out' % s['notChosen'])
     if s['hiddenSkipped']:
         log('  %d hidden objects skipped (tick "Include hidden" or use --hidden to include them)' % s['hiddenSkipped'])
     if s['noMesh']:
@@ -541,6 +583,10 @@ def main():
     ap.add_argument('--curves', action='store_true', help='include curves as edges (DAE only)')
     ap.add_argument('--subd', type=int, default=2, help='SubD smoothness level (default 2)')
     ap.add_argument('--out', help='output folder (default: next to each .3dm)')
+    ap.add_argument('--layers', type=lambda t: [x.strip() for x in t.split(';') if x.strip()], metavar='"A;B::C"',
+                    help='only convert these Rhino layers (full paths, separated by ;). A parent layer includes its sub-layers. '
+                         'Use --list-layers to see them.')
+    ap.add_argument('--list-layers', action='store_true', help='just list the layers in each file and stop')
     ap.add_argument('--cut', type=parse_size, metavar='WxDxH',
                     help='also cut the model at actual size into 3D-printable STL pieces no bigger than this, in mm '
                          '(e.g. 250x250x250 for a Bambu Lab printer)')
@@ -552,6 +598,11 @@ def main():
     ok = True
     for p in paths:
         try:
+            if args.list_layers:
+                log(p)
+                for name, n, vis in scan_layers(p):
+                    log('  %-60s %6d objects%s' % (name, n, '' if vis else '  (hidden)'))
+                continue
             ok = convert(p, args) and ok
         except (ValueError, OSError) as e:
             log('  Could not convert: %s' % e)

@@ -53,12 +53,87 @@ def run_job(files, args, q):
     q.put(('done', (ok_all, last)))
 
 
+def scan_job(path, q):
+    try:
+        q.put(('layers', conv.scan_layers(path)))
+    except Exception as e:  # shown to the user
+        q.put(('error', str(e)))
+
+
+class PartsDialog(tk.Toplevel):
+    """Tick which Rhino layers to convert. Ticking a layer ticks its sub-layers."""
+
+    def __init__(self, parent, fname, layers, chosen):
+        super().__init__(parent)
+        self.title('Choose parts - ' + fname)
+        self.transient(parent)
+        self.geometry('560x520')
+        self.result = None
+        ttk.Label(self, text='Tick the parts (Rhino layers) to convert and cut.\n'
+                             'Ticking a layer also ticks its sub-layers.', justify='left').pack(anchor='w', padx=12, pady=(12, 6))
+        top = ttk.Frame(self)
+        top.pack(fill='x', padx=12)
+        ttk.Button(top, text='Select all', command=lambda: self.set_all(True)).pack(side='left')
+        ttk.Button(top, text='Select none', command=lambda: self.set_all(False)).pack(side='left', padx=6)
+
+        box = ttk.Frame(self, relief='sunken', borderwidth=1)
+        box.pack(fill='both', expand=True, padx=12, pady=8)
+        canvas = tk.Canvas(box, highlightthickness=0, background='white')
+        sb = ttk.Scrollbar(box, command=canvas.yview)
+        inner = tk.Frame(canvas, background='white')
+        inner.bind('<Configure>', lambda e: canvas.configure(scrollregion=canvas.bbox('all')))
+        canvas.create_window((0, 0), window=inner, anchor='nw')
+        canvas.configure(yscrollcommand=sb.set)
+        sb.pack(side='right', fill='y')
+        canvas.pack(side='left', fill='both', expand=True)
+        canvas.bind_all('<MouseWheel>', lambda e: canvas.yview_scroll(int(-e.delta / 120), 'units'))
+        self.bind('<Destroy>', lambda e: e.widget is self and canvas.unbind_all('<MouseWheel>'))
+
+        self.vars = {}
+        for name, count, visible in layers:
+            depth = name.count('::')
+            label = name.split('::')[-1] + '   (%d object%s)' % (count, '' if count == 1 else 's')
+            if not visible:
+                label += '   hidden in Rhino'
+            v = tk.BooleanVar(value=(name in chosen) if chosen is not None else visible)
+            tk.Checkbutton(inner, text=label, variable=v, anchor='w', background='white', activebackground='white',
+                           borderwidth=0, highlightthickness=0,
+                           command=lambda n=name, v=v: self.cascade(n, v.get())).pack(fill='x', padx=(8 + 22 * depth, 8))
+            self.vars[name] = v
+
+        bot = ttk.Frame(self)
+        bot.pack(fill='x', padx=12, pady=(0, 12))
+        ttk.Button(bot, text='OK', command=self.ok).pack(side='right')
+        ttk.Button(bot, text='Cancel', command=self.destroy).pack(side='right', padx=6)
+        self.grab_set()
+
+    def cascade(self, name, on):
+        for n, v in self.vars.items():
+            if n.startswith(name + '::'):
+                v.set(on)
+
+    def set_all(self, on):
+        for v in self.vars.values():
+            v.set(on)
+
+    def ok(self):
+        picked = [n for n, v in self.vars.items() if v.get()]
+        if not picked:
+            messagebox.showinfo(APP, 'Tick at least one part.', parent=self)
+            return
+        self.result = picked
+        self.destroy()
+
+
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title(APP)
         self.minsize(640, 660)
         self.files = []
+        self.layer_cache = {}  # path -> [(name, count, visible)]
+        self.choice = {}       # path -> list of chosen layer names (missing = all visible layers)
+        self.scan = None
         self.out_dir = None  # None = next to each .3dm
         self.last_out = None
         self.msgs = None
@@ -78,6 +153,9 @@ class App(tk.Tk):
         row.pack(fill='x', padx=8, pady=(0, 8))
         ttk.Button(row, text='Add .3dm files…', command=self.add_files).pack(side='left')
         ttk.Button(row, text='Clear', command=self.clear_files).pack(side='left', padx=6)
+        self.parts_btn = ttk.Button(row, text='Choose parts…', command=self.choose_parts)
+        self.parts_btn.pack(side='left')
+        ttk.Label(row, text='  pick which Rhino layers to convert', foreground='#555').pack(side='left')
 
         # 2. output
         f2 = ttk.LabelFrame(root, text='2. Output')
@@ -181,17 +259,86 @@ class App(tk.Tk):
                 self.finish((False, None))
         self.after(100, self.pump)
 
+    def label(self, p):
+        size = os.path.getsize(p) / 1048576
+        t = '%s   (%.0f MB)' % (os.path.basename(p), size)
+        if p in self.choice:
+            t += '   - %d of %d layers chosen' % (len(self.choice[p]), len(self.layer_cache.get(p, [])))
+        return t
+
+    def refresh_list(self):
+        sel = self.listbox.curselection()
+        self.listbox.delete(0, 'end')
+        for p in self.files:
+            self.listbox.insert('end', self.label(p))
+        for i in sel:
+            self.listbox.selection_set(i)
+
     def add_files(self):
         paths = filedialog.askopenfilenames(title='Choose Rhino files', filetypes=[('Rhino 3D models', '*.3dm'), ('All files', '*.*')])
         for p in paths:
             if p not in self.files:
                 self.files.append(p)
-                size = os.path.getsize(p) / 1048576
-                self.listbox.insert('end', '%s   (%.0f MB)' % (os.path.basename(p), size))
+        self.refresh_list()
+        if len(self.files) == 1:
+            self.listbox.selection_set(0)
 
     def clear_files(self):
         self.files = []
+        self.choice = {}
         self.listbox.delete(0, 'end')
+
+    def choose_parts(self):
+        if self.busy or self.scan:
+            return
+        sel = self.listbox.curselection()
+        if not sel and len(self.files) == 1:
+            sel = (0,)
+        if not sel:
+            messagebox.showinfo(APP, 'Add a .3dm file first, then click it in the list.' if not self.files
+                                else 'Click a file in the list first.')
+            return
+        path = self.files[sel[0]]
+        if path in self.layer_cache:
+            self.show_parts(path)
+            return
+        self.write('Reading the layers of %s (a big file takes a few seconds)...' % os.path.basename(path))
+        self.parts_btn.configure(state='disabled')
+        self.go.configure(state='disabled')
+        self.bar.start(12)
+        q = mp.Queue()
+        proc = mp.Process(target=scan_job, args=(path, q), daemon=True)
+        proc.start()
+        self.scan = (path, q, proc)
+        self.after(200, self.check_scan)
+
+    def check_scan(self):
+        path, q, proc = self.scan
+        try:
+            kind, val = q.get_nowait()
+        except queue.Empty:
+            if proc.is_alive():
+                self.after(200, self.check_scan)
+                return
+            kind, val = 'error', 'the reader stopped unexpectedly (out of memory?)'
+        self.scan = None
+        self.bar.stop()
+        self.parts_btn.configure(state='normal')
+        self.go.configure(state='normal')
+        if kind == 'error':
+            self.write('  Could not read the layers: %s' % val)
+            return
+        self.layer_cache[path] = val
+        self.write('  %d layers found.' % len(val))
+        self.show_parts(path)
+
+    def show_parts(self, path):
+        dlg = PartsDialog(self, os.path.basename(path), self.layer_cache[path], self.choice.get(path))
+        self.wait_window(dlg)
+        if dlg.result is not None:
+            self.choice[path] = dlg.result  # exactly what was ticked, hidden layers included
+            self.write('  %s: %d of %d layers chosen.' % (os.path.basename(path), len(dlg.result), len(self.layer_cache[path])))
+            self.refresh_list()
 
     def pick_out(self):
         d = filedialog.askdirectory(title='Save converted files to')
@@ -232,6 +379,7 @@ class App(tk.Tk):
             return
         u = self.v_units.get()
         args = argparse.Namespace(formats=','.join(fmts), units='auto' if u == UNITS[0] else u, cut=cut,
+                                  layers={p: list(v) for p, v in self.choice.items()},
                                   hidden=self.v_hidden.get(), curves=self.v_curves.get(), subd=2, out=self.out_dir)
         self.busy = True
         self.go.configure(text='Stop')
