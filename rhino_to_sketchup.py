@@ -493,6 +493,10 @@ def convert(path, args):
         log('  No 3D geometry was found to convert.')
         return False
 
+    import print_cut  # numpy is only needed from here on
+    build = getattr(args, 'cut', None)
+    info = print_cut.report(model, log, build or (250, 250, 250))
+
     fmts = [f.strip().lower() for f in args.formats.split(',') if f.strip()]
     written = []
     if 'dae' in fmts:
@@ -509,8 +513,23 @@ def convert(path, args):
         written.append(p)
     for p in written:
         log('  wrote %s (%s)' % (p, mb(p)))
-    log('  units: %s' % out_u['name'])
+    if written:
+        log('  units: %s' % out_u['name'])
+    if build:
+        log('  Cutting into %g x %g x %g mm pieces for 3D printing...' % tuple(build))
+        model['lines'] = []  # printers need surfaces only
+        if not print_cut.cut(model, out_dir, base, build, log, info):
+            return False
     return True
+
+
+def parse_size(text):
+    parts = [float(v) for v in text.lower().replace('*', 'x').split('x')]
+    if len(parts) == 1:
+        parts *= 3
+    if len(parts) != 3 or min(parts) <= 0:
+        raise argparse.ArgumentTypeError('use a size like 250x250x250 (mm)')
+    return tuple(parts)
 
 
 def main():
@@ -522,6 +541,9 @@ def main():
     ap.add_argument('--curves', action='store_true', help='include curves as edges (DAE only)')
     ap.add_argument('--subd', type=int, default=2, help='SubD smoothness level (default 2)')
     ap.add_argument('--out', help='output folder (default: next to each .3dm)')
+    ap.add_argument('--cut', type=parse_size, metavar='WxDxH',
+                    help='also cut the model at actual size into 3D-printable STL pieces no bigger than this, in mm '
+                         '(e.g. 250x250x250 for a Bambu Lab printer)')
     args = ap.parse_args()
 
     paths = []

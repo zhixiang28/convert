@@ -57,7 +57,7 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title(APP)
-        self.minsize(620, 560)
+        self.minsize(640, 660)
         self.files = []
         self.out_dir = None  # None = next to each .3dm
         self.last_out = None
@@ -112,6 +112,22 @@ class App(tk.Tk):
         self.v_curves = tk.BooleanVar(value=False)
         ttk.Checkbutton(f3, text='Include hidden objects and hidden layers', variable=self.v_hidden).pack(anchor='w', padx=8, pady=(8, 0))
         ttk.Checkbutton(f3, text='Include curves as edges (DAE only)', variable=self.v_curves).pack(anchor='w', padx=8, pady=(0, 8))
+
+        # 4. 3d printing
+        f4 = ttk.LabelFrame(root, text='4. 3D printing (optional)')
+        f4.pack(fill='x', **pad)
+        self.v_cut = tk.BooleanVar(value=False)
+        ttk.Checkbutton(f4, text='Cut into pieces that fit my 3D printer (actual size, STL in mm)',
+                        variable=self.v_cut).pack(anchor='w', padx=8, pady=(8, 2))
+        prow = ttk.Frame(f4)
+        prow.pack(fill='x', padx=8, pady=(0, 8))
+        ttk.Label(prow, text='Largest piece (mm):').pack(side='left')
+        self.v_bx, self.v_by, self.v_bz = tk.StringVar(value='250'), tk.StringVar(value='250'), tk.StringVar(value='250')
+        for i, v in enumerate((self.v_bx, self.v_by, self.v_bz)):
+            if i:
+                ttk.Label(prow, text='x').pack(side='left', padx=2)
+            ttk.Entry(prow, textvariable=v, width=6, justify='center').pack(side='left', padx=(6 if not i else 0, 0))
+        ttk.Label(prow, text='  (Bambu Lab: 250 x 250 x 250)', foreground='#555').pack(side='left')
 
         # go
         grow = ttk.Frame(root)
@@ -202,11 +218,20 @@ class App(tk.Tk):
             messagebox.showinfo(APP, 'Add at least one .3dm file first.')
             return
         fmts = [n for n, v in (('obj', self.v_obj), ('dae', self.v_dae), ('stl', self.v_stl)) if v.get()]
-        if not fmts:
-            messagebox.showinfo(APP, 'Tick at least one format.')
+        cut = None
+        if self.v_cut.get():
+            try:
+                cut = tuple(float(v.get()) for v in (self.v_bx, self.v_by, self.v_bz))
+                if min(cut) <= 0:
+                    raise ValueError
+            except ValueError:
+                messagebox.showinfo(APP, 'Type the largest piece size as three numbers in mm, e.g. 250, 250, 250.')
+                return
+        if not fmts and not cut:
+            messagebox.showinfo(APP, 'Tick at least one format, or tick the 3D printing option.')
             return
         u = self.v_units.get()
-        args = argparse.Namespace(formats=','.join(fmts), units='auto' if u == UNITS[0] else u,
+        args = argparse.Namespace(formats=','.join(fmts), units='auto' if u == UNITS[0] else u, cut=cut,
                                   hidden=self.v_hidden.get(), curves=self.v_curves.get(), subd=2, out=self.out_dir)
         self.busy = True
         self.go.configure(text='Stop')

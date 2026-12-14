@@ -6,6 +6,7 @@ on:
     paths:
       - rhino_to_sketchup.py
       - rhino_to_sketchup_gui.py
+      - print_cut.py
       - installer/**
       - .github/workflows/build-windows.yml
 
@@ -23,26 +24,27 @@ jobs:
           python-version: "3.12"
 
       - name: Install build tools
-        run: python -m pip install rhino3dm pyinstaller
+        run: python -m pip install rhino3dm numpy pyinstaller
 
       - name: Build RhinoFileConvertor.exe
-        run: pyinstaller --noconfirm --onefile --windowed --name RhinoFileConvertor --collect-all rhino3dm --hidden-import uuid rhino_to_sketchup_gui.py
+        run: pyinstaller --noconfirm --onefile --windowed --name RhinoFileConvertor --collect-all rhino3dm --hidden-import uuid --hidden-import print_cut rhino_to_sketchup_gui.py
 
       - name: Smoke test the converter
         shell: python
         run: |
           import rhino3dm as r, subprocess, sys, os
-          f = r.File3dm(); m = r.Mesh()
+          f = r.File3dm(); f.Settings.ModelUnitSystem = r.UnitSystem.Millimeters; m = r.Mesh()
           for p in [(0,0,0),(1,0,0),(1,1,0),(0,1,0)]: m.Vertices.Add(*p)
           m.Faces.AddFace(0,1,2,3); f.Objects.AddMesh(m); f.Write('t.3dm', 8)
           subprocess.run([sys.executable, 'rhino_to_sketchup.py', 't.3dm', '--formats', 'obj,dae,stl'], check=True)
           assert os.path.getsize('t.obj') > 0
           # now the packaged app itself, which is what people run
           os.makedirs('exetest', exist_ok=True)
-          subprocess.run([r'dist\RhinoFileConvertor.exe', '--cli', 't.3dm', '--formats', 'obj,dae', '--out', 'exetest'], timeout=300)
+          subprocess.run([r'dist\RhinoFileConvertor.exe', '--cli', 't.3dm', '--formats', 'obj,dae', '--cut', '0.5x0.5x0.5', '--out', 'exetest'], timeout=300)
           for f in ('t.obj', 't.mtl', 't.dae'):
               assert os.path.getsize(os.path.join('exetest', f)) > 0, f + ' missing: the packaged app failed'
-          print('packaged app converted OK')
+          assert len([f for f in os.listdir(os.path.join('exetest', 't_3dprint')) if f.endswith('.stl')]) == 4, 'cutting failed'
+          print('packaged app converted and cut OK')
 
       - name: Build installer (per-user, no admin)
         shell: pwsh
