@@ -39,12 +39,17 @@ jobs:
           subprocess.run([sys.executable, 'rhino_to_sketchup.py', 't.3dm', '--formats', 'obj,dae,stl'], check=True)
           assert os.path.getsize('t.obj') > 0
           # now the packaged app itself, which is what people run
+          exe = r'dist\RhinoFileConvertor.exe'
           os.makedirs('exetest', exist_ok=True)
-          subprocess.run([r'dist\RhinoFileConvertor.exe', '--cli', 't.3dm', '--formats', 'obj,dae', '--cut', '0.5x0.5x0.5', '--out', 'exetest'], timeout=300)
-          for f in ('t.obj', 't.mtl', 't.dae'):
-              assert os.path.getsize(os.path.join('exetest', f)) > 0, f + ' missing: the packaged app failed'
-          assert len([f for f in os.listdir(os.path.join('exetest', 't_3dprint')) if f.endswith('.stl')]) == 4, 'cutting failed'
-          print('packaged app converted and cut OK')
+          subprocess.run([exe, '--cli', 't.3dm', '--formats', 'obj,dae,stl', '--out', 'exetest'], timeout=300)
+          for f in ('t.obj', 't.mtl', 't.dae', 't.stl'):
+              assert os.path.getsize(os.path.join('exetest', f)) > 0, f + ' missing: the packaged app failed to convert'
+          subprocess.run([exe, '--cli', 't.3dm', '--parts', 'object', '--cut', '0.5x0.5x0.5', '--out', 'exetest'], timeout=300)
+          subprocess.run([exe, '--cli', r'exetest\t.stl', '--parts', 'object', '--cut', '0.5x0.5x0.5', '--out', 'exetest'], timeout=300)
+          for folder in ('t_parts', 't_stl_parts'):
+              stls = [f for _, _, fs in os.walk(os.path.join('exetest', folder)) for f in fs if f.endswith('.stl')]
+              assert len(stls) == 4, '%s: expected 4 pieces, got %s' % (folder, stls)
+          print('packaged app converted, split and cut OK')
 
       - name: Build installer (per-user, no admin)
         shell: pwsh

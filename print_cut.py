@@ -31,7 +31,7 @@ def bbox(model, scale):
     return lo * scale, hi * scale
 
 
-def report(model, log, build):
+def report(model, log, build, grid=True):
     """Size in mm and how many build-volume boxes the model spans."""
     to_mm = model['unit']['meters'] / 0.001
     lo, hi = bbox(model, to_mm)
@@ -41,8 +41,9 @@ def report(model, log, build):
     n = [max(1, math.ceil(size[i] / build[i] - 1e-9)) for i in range(3)]
     log('  Model size at actual size: %.0f x %.0f x %.0f mm (W x D x H), file units: %s'
         % (size[0], size[1], size[2], model['unit']['name']))
-    log('  At a %g x %g x %g mm print size that is a grid of %d x %d x %d = up to %d pieces'
-        % (build[0], build[1], build[2], n[0], n[1], n[2], n[0] * n[1] * n[2]))
+    if grid:
+        log('  At a %g x %g x %g mm print size that is a grid of %d x %d x %d = up to %d pieces'
+            % (build[0], build[1], build[2], n[0], n[1], n[2], n[0] * n[1] * n[2]))
     return lo, size, n
 
 
@@ -222,3 +223,188 @@ def cut(model, out_dir, base, build, log, info=None):
     log('  %d pieces written to %s (%d triangles were cut at piece walls)' % (len(pieces), folder, clipped))
     log('  See pieces.txt in that folder for where each piece goes.')
     return pieces
+
+
+# ---------------------------------------------------------------- one file per part
+def _safe(name, used):
+    import re
+    n = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', '_', name).strip(' ._') or 'part'
+    n = n[:80]
+    out, k = n, 2
+    while out.lower() in used:
+        out = '%s_%d' % (n, k)
+        k += 1
+    used.add(out.lower())
+    return out
+
+
+def _fits(size, build):
+    """True if the part fits the build volume in some 90-degree orientation."""
+    return all(a <= b + 1e-6 for a, b in zip(sorted(size), sorted(build)))
+
+
+def _write_stl(groups, to_mm, path, label):
+    count = 0
+    with open(path, 'wb') as fh:
+        fh.write(label.encode()[:80].ljust(80, b'\0'))
+        fh.write(b'\0\0\0\0')
+        for g in groups:
+            P = np.frombuffer(g.pos, dtype=np.float64).reshape(-1, 3) * to_mm
+            I = np.frombuffer(g.idx, dtype=np.uint32).reshape(-1, 3)
+            for s in range(0, len(I), CHUNK):
+                rec = _records(P[I[s:s + CHUNK]])
+                fh.write(rec.tobytes())
+                count += len(rec)
+        fh.seek(80)
+        fh.write(np.uint32(count).tobytes())
+    return count
+
+
+def write_parts(model, out_dir, base, mode, build, log):
+    """mode 'object': one STL per Rhino object; 'layer': one STL per layer.
+    Parts bigger than build (mm, any orientation) are cut into pieces that fit."""
+    to_mm = model['unit']['meters'] / 0.001
+    parts = {}
+    for g in model['groups']:
+        key = g.part if mode == 'object' else g.layer
+        parts.setdefault(key, []).append(g)
+    if not parts:
+        log('  Nothing to save.')
+        return []
+    folder = os.path.join(out_dir, base + '_parts')
+    os.makedirs(folder, exist_ok=True)
+    used, rows, n_cut, n_fail = set(), [], 0, 0
+    log('  Saving %d parts, one STL file each...' % len(parts))
+
+    def order(k):
+        return k if mode == 'layer' else (parts[k][0].layer, k[0])
+
+    for i, key in enumerate(sorted(parts, key=order)):
+        gs = parts[key]
+        layer = gs[0].layer
+        if mode == 'object':
+            idx, oname = key
+            leaf = layer.split('::')[-1]
+            name = _safe('%s_%s' % (leaf, oname) if oname else '%s_%d' % (leaf, idx + 1), used)
+        else:
+            name = _safe(layer.replace('::', ' - '), used)
+        lo, hi = bbox({'groups': gs}, to_mm)
+        size = hi - lo
+        if build is None or _fits(size, build):
+            tris = _write_stl(gs, to_mm, os.path.join(folder, name + '.stl'), 'Rhino File Convertor part ' + name)
+            rows.append((name + '.stl', layer, size, 'fits the printer' if build else '', tris))
+        else:
+            sub = {'groups': gs, 'unit': model['unit'], 'lines': []}
+            pieces = cut(sub, folder, name, build, lambda m: None)
+            if pieces:
+                n_cut += 1
+                rows.append((name + '_3dprint\\', layer, size, 'too big: cut into %d pieces' % len(pieces), sum(p[2] for p in pieces)))
+            else:
+                n_fail += 1
+                rows.append((name, layer, size, 'NOT SAVED: far too big to cut (scale it down or check for stray geometry)', 0))
+        if (i + 1) % 200 == 0:
+            log('  parts saved: %d / %d' % (i + 1, len(parts)))
+
+    with open(os.path.join(folder, 'parts.txt'), 'w', encoding='utf-8') as fh:
+        fh.write('%s: one file per %s, actual size, millimetres\n' % (base, 'Rhino object' if mode == 'object' else 'layer'))
+        if build:
+            fh.write('Printer size: %g x %g x %g mm. A part "fits" if it fits in any 90-degree orientation;\n'
+                     'bigger parts were cut into pieces (see the folder named after the part, and its pieces.txt).\n' % tuple(build))
+        fh.write('\n%-50s %-30s %-28s %-12s %s\n' % ('file', 'layer', 'size W x D x H (mm)', 'triangles', 'note'))
+        for f, layer, size, note, tris in rows:
+            fh.write('%-50s %-30s %-28s %-12d %s\n' % (f, layer[:30], '%.1f x %.1f x %.1f' % tuple(size), tris, note))
+    fit = len(rows) - n_cut - n_fail
+    log('  %d parts saved to %s' % (len(rows), folder))
+    if build:
+        log('  %d fit the printer as they are, %d were too big and were cut into pieces%s.'
+            % (fit, n_cut, (', %d were far too big to cut and were NOT saved' % n_fail) if n_fail else ''))
+    failed = [r for r in rows if r[3].startswith('NOT SAVED')]
+    for f, layer, size, note, tris in failed[:10]:
+        log('    not saved: %s (layer %s), %.0f x %.0f x %.0f mm' % (f, layer, size[0], size[1], size[2]))
+    if len(failed) > 10:
+        log('    ... and %d more, see parts.txt' % (len(failed) - 10))
+    log('  See parts.txt in that folder for every part and its size.')
+    return rows
+
+
+# ---------------------------------------------------------------- STL input
+class _Group:  # same shape as rhino_to_sketchup.Group
+    def __init__(self, layer, pos, idx, part=None):
+        self.layer, self.mat, self.part = layer, None, part
+        self.pos, self.idx = pos, idx
+
+    @property
+    def nverts(self):
+        return len(self.pos) // 3
+
+
+def _read_stl_triangles(path):
+    size = os.path.getsize(path)
+    with open(path, 'rb') as fh:
+        head = fh.read(84)
+    if len(head) == 84:
+        n = int(np.frombuffer(head[80:84], '<u4')[0])
+        if 84 + n * 50 == size:  # binary STL
+            rec = np.fromfile(path, dtype=STL_REC, count=n, offset=84)
+            return rec['v'].astype(np.float64)
+    # ASCII STL: read every "vertex x y z" line
+    import re
+    pts = []
+    num = re.compile(rb'^\s*vertex\s+(\S+)\s+(\S+)\s+(\S+)', re.I | re.M)
+    with open(path, 'rb') as fh:
+        data = fh.read()
+    if not data.lstrip().lower().startswith(b'solid'):
+        raise ValueError('This does not look like an STL file.')
+    for m in num.finditer(data):
+        pts.append((float(m.group(1)), float(m.group(2)), float(m.group(3))))
+    if len(pts) < 3:
+        raise ValueError('No triangles found in this STL file.')
+    return np.array(pts[:len(pts) // 3 * 3], dtype=np.float64).reshape(-1, 3, 3)
+
+
+def _components(idx, nverts):
+    """Label connected pieces of a triangle mesh (vertices shared = connected)."""
+    lab = np.arange(nverts, dtype=np.int64)
+    a = np.concatenate([idx[:, 0], idx[:, 1]])
+    b = np.concatenate([idx[:, 1], idx[:, 2]])
+    while True:
+        la, lb = lab[a], lab[b]
+        mn = np.minimum(la, lb)
+        new = lab.copy()
+        np.minimum.at(new, la, mn)
+        np.minimum.at(new, lb, mn)
+        while True:  # pointer jumping
+            nn = new[new]
+            if np.array_equal(nn, new):
+                break
+            new = nn
+        if np.array_equal(new, lab):
+            return lab
+        lab = new
+
+
+def load_stl(path, by_part=False, log=print):
+    """Read an STL (assumed millimetres) into the same model shape read_model returns.
+    by_part: split it into its separate (unconnected) pieces."""
+    tris = _read_stl_triangles(path)
+    name = os.path.splitext(os.path.basename(path))[0]
+    flat = tris.reshape(-1, 3)
+    pos, inv = np.unique(flat, axis=0, return_inverse=True)  # merge the repeated corners
+    idx = inv.reshape(-1, 3).astype(np.uint32)
+    log('  %d triangles read (STL has no units: treated as millimetres)' % len(idx))
+    groups = []
+    if by_part and len(idx):
+        lab = _components(idx, len(pos))
+        tlab = lab[idx[:, 0]]
+        order = np.argsort(tlab, kind='stable')
+        tlab, idx = tlab[order], idx[order]
+        cuts = np.flatnonzero(np.diff(tlab)) + 1
+        for n, blk in enumerate(np.split(idx, cuts)):
+            used, local = np.unique(blk, return_inverse=True)
+            groups.append(_Group(name, np.ascontiguousarray(pos[used]).ravel(),
+                                 local.reshape(-1, 3).astype(np.uint32), part=(n, 'part%d' % (n + 1))))
+        log('  %d separate pieces found in the STL' % len(groups))
+    else:
+        groups.append(_Group(name, pos.ravel(), idx, part=(0, name)))
+    return {'unit': {'name': 'millimeter', 'meters': 0.001, 'value': 2}, 'groups': groups, 'lines': [],
+            'materials': {}, 'stats': {}, 'layerCount': 1}

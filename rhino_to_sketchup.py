@@ -71,10 +71,10 @@ def enum_val(e):
 
 # ---------------------------------------------------------------- read
 class Group:
-    __slots__ = ('layer', 'mat', 'pos', 'idx')
+    __slots__ = ('layer', 'mat', 'pos', 'idx', 'part')
 
-    def __init__(self, layer, mat, idx_type='I'):
-        self.layer, self.mat = layer, mat
+    def __init__(self, layer, mat, idx_type='I', part=None):
+        self.layer, self.mat, self.part = layer, mat, part
         self.pos = array('d')
         self.idx = array(idx_type)
 
@@ -115,7 +115,8 @@ def scan_layers(path):
     return [(n, counts[i], l.IsVisible) for i, (n, l) in enumerate(zip(names, doc.Layers))]
 
 
-def read_model(path, hidden=False, curves=False, subd_level=2, curve_segs=32, only_layers=None, exact=False):
+def read_model(path, hidden=False, curves=False, subd_level=2, curve_segs=32, only_layers=None, exact=False,
+               by_object=False):
     """only_layers: set of layer full paths to convert (None = all layers). A parent
     includes its sub-layers unless exact (the window app lists every layer itself)."""
     t = time.time()
@@ -148,7 +149,8 @@ def read_model(path, hidden=False, curves=False, subd_level=2, curve_segs=32, on
     objs = list(doc.Objects)
     by_id = {str(o.Attributes.ObjectId): o for o in objs}
 
-    groups = {}       # (layer, mat) -> Group
+    groups = {}       # (part, layer, mat) -> Group; part is the top-level object when by_object
+    cur_part = [None]  # set per top-level object while it is meshed
     line_groups = {}  # layer -> Group (idx holds segment pairs)
     mat_table = {}    # key -> {name, color, alpha}
     stats = {'meshed': 0, 'curves': 0, 'skipped': {}, 'noMesh': 0, 'hiddenSkipped': 0, 'notChosen': 0,
@@ -198,9 +200,10 @@ def read_model(path, hidden=False, curves=False, subd_level=2, curve_segs=32, on
             return False
         p = xform_pts(mesh.Vertices.ToFloatArray(), xf)
         q = mesh.Faces.ToIntArray(False)  # 4 per face; triangle when the last two match
-        g = groups.get((lname, mkey))
+        key = (cur_part[0], lname, mkey)
+        g = groups.get(key)
         if g is None:
-            g = groups[(lname, mkey)] = Group(lname, mkey)
+            g = groups[key] = Group(lname, mkey, part=cur_part[0])
         base = g.nverts
         g.pos.extend(p)
         tri = array('I')
@@ -314,6 +317,8 @@ def read_model(path, hidden=False, curves=False, subd_level=2, curve_segs=32, on
     t = time.time()
     for i, o in enumerate(objs):
         if not o.Attributes.IsInstanceDefinitionObject:
+            if by_object:  # (index, Rhino object name) identifies the part
+                cur_part[0] = (i, o.Attributes.Name or '')
             handle(o, None, 0, None)
         if (i + 1) % 2000 == 0 and time.time() - t > 2:
             log('  meshing objects: %d / %d' % (i + 1, n))
@@ -502,25 +507,13 @@ def mb(path):
     return '%.1f MB' % (os.path.getsize(path) / 1048576)
 
 
-def convert(path, args):
-    log('Converting %s (%s)' % (path, mb(path)))
+def _load(path, args, by_object=False):
     only, exact = getattr(args, 'layers', None), False
     if isinstance(only, dict):  # the window app passes an exact choice per file
         only, exact = only.get(path), True
-    model = read_model(path, hidden=args.hidden, curves=args.curves, subd_level=args.subd,
-                       only_layers=set(only) if only is not None else None, exact=exact)
+    model = read_model(path, hidden=args.hidden, curves=getattr(args, 'curves', False), subd_level=getattr(args, 'subd', 2),
+                       only_layers=set(only) if only is not None else None, exact=exact, by_object=by_object)
     s = model['stats']
-    if args.units == 'auto':
-        out_u = {'name': model['unit']['name'], 'meters': model['unit']['meters']}
-    else:
-        name, meters = UNIT_BY_NAME[args.units]
-        out_u = {'name': name, 'meters': meters}
-    base = os.path.splitext(os.path.basename(path))[0]
-    out_dir = args.out or os.path.dirname(os.path.abspath(path))
-    os.makedirs(out_dir, exist_ok=True)
-    meta = {'name': base, 'source': os.path.basename(path), 'outUnit': out_u}
-    scale = model['unit']['meters'] / out_u['meters']
-
     log('  %d objects meshed, %d triangles, %d blocks, %d layers' % (s['meshed'], s['tris'], s['blocks'], model['layerCount']))
     if s['notChosen']:
         log('  %d objects on layers you did not choose were left out' % s['notChosen'])
@@ -531,13 +524,34 @@ def convert(path, args):
         log('    Fix: open the file in Rhino, run Mesh or shade the viewport, then save normally (not "Save small").')
     for why, n in sorted(s['skipped'].items()):
         log('  skipped %d: %s' % (n, why))
+    return model
+
+
+def _out_dir(path, args):
+    d = args.out or os.path.dirname(os.path.abspath(path))
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def convert(path, args):
+    """Step 1: .3dm -> DAE / OBJ / STL."""
+    log('Converting %s (%s)' % (path, mb(path)))
+    model = _load(path, args)
     if not model['groups'] and not model['lines']:
         log('  No 3D geometry was found to convert.')
         return False
+    if args.units == 'auto':
+        out_u = {'name': model['unit']['name'], 'meters': model['unit']['meters']}
+    else:
+        name, meters = UNIT_BY_NAME[args.units]
+        out_u = {'name': name, 'meters': meters}
+    base = os.path.splitext(os.path.basename(path))[0]
+    out_dir = _out_dir(path, args)
+    meta = {'name': base, 'source': os.path.basename(path), 'outUnit': out_u}
+    scale = model['unit']['meters'] / out_u['meters']
 
     import print_cut  # numpy is only needed from here on
-    build = getattr(args, 'cut', None)
-    info = print_cut.report(model, log, build or (250, 250, 250))
+    print_cut.report(model, log, (250, 250, 250), grid=False)
 
     fmts = [f.strip().lower() for f in args.formats.split(',') if f.strip()]
     written = []
@@ -557,12 +571,36 @@ def convert(path, args):
         log('  wrote %s (%s)' % (p, mb(p)))
     if written:
         log('  units: %s' % out_u['name'])
-    if build:
-        log('  Cutting into %g x %g x %g mm pieces for 3D printing...' % tuple(build))
-        model['lines'] = []  # printers need surfaces only
-        if not print_cut.cut(model, out_dir, base, build, log, info):
-            return False
-    return True
+    return bool(written)
+
+
+def make_print(path, args):
+    """Step 2: .3dm or .stl -> 3D-printable STL files at actual size (mm).
+    args.split: 'object' (one file per Rhino object / separate STL piece), 'layer', or None (cut the whole
+    model on a grid). args.cut: printer size in mm; parts bigger than it are cut into pieces that fit."""
+    import print_cut
+    log('3D print files from %s (%s)' % (path, mb(path)))
+    split, build = getattr(args, 'split', None), getattr(args, 'cut', None)
+    if path.lower().endswith('.stl'):
+        model = print_cut.load_stl(path, by_part=split == 'object', log=log)
+        if split == 'layer':
+            split = 'object'  # an STL has no layers: it is one part, or its separate pieces
+    else:
+        model = _load(path, args, by_object=split == 'object')
+    model['lines'] = []  # printers need surfaces only
+    if not model['groups']:
+        log('  No 3D surfaces were found.')
+        return False
+    base = os.path.splitext(os.path.basename(path))[0]
+    if path.lower().endswith('.stl'):
+        base += '_stl'  # keeps "model.stl" and "model.3dm" from writing into the same folder
+    out_dir = _out_dir(path, args)
+    if split:
+        print_cut.report(model, log, build or (250, 250, 250), grid=False)
+        return bool(print_cut.write_parts(model, out_dir, base, split, build, log))
+    build = build or (250, 250, 250)
+    log('  Cutting the whole model into %g x %g x %g mm pieces...' % tuple(build))
+    return bool(print_cut.cut(model, out_dir, base, build, log))
 
 
 def parse_size(text):
@@ -575,8 +613,9 @@ def parse_size(text):
 
 
 def main():
-    ap = argparse.ArgumentParser(description='Convert Rhino .3dm files to SketchUp-friendly DAE / OBJ / STL on this computer.')
-    ap.add_argument('files', nargs='+', help='.3dm files (wildcards OK)')
+    ap = argparse.ArgumentParser(description='Convert Rhino .3dm files to DAE / OBJ / STL, or (with --parts / --cut) '
+                                             'make 3D-print STL files from .3dm or .stl files, on this computer.')
+    ap.add_argument('files', nargs='+', help='.3dm files, or .stl files for --parts/--cut (wildcards OK)')
     ap.add_argument('--formats', default='dae', help='comma list of dae, obj, stl (default: dae)')
     ap.add_argument('--units', default='auto', choices=['auto'] + sorted(UNIT_BY_NAME), help='output units (default: same as the Rhino file)')
     ap.add_argument('--hidden', action='store_true', help='include hidden objects and hidden layers')
@@ -586,10 +625,13 @@ def main():
     ap.add_argument('--layers', type=lambda t: [x.strip() for x in t.split(';') if x.strip()], metavar='"A;B::C"',
                     help='only convert these Rhino layers (full paths, separated by ;). A parent layer includes its sub-layers. '
                          'Use --list-layers to see them.')
+    ap.add_argument('--parts', choices=['object', 'layer'], dest='split',
+                    help='3D print step: one STL per Rhino object (for an STL: per separate piece) or per layer, '
+                         'actual size in mm. With --cut, parts bigger than that size are cut into pieces that fit.')
     ap.add_argument('--list-layers', action='store_true', help='just list the layers in each file and stop')
     ap.add_argument('--cut', type=parse_size, metavar='WxDxH',
-                    help='also cut the model at actual size into 3D-printable STL pieces no bigger than this, in mm '
-                         '(e.g. 250x250x250 for a Bambu Lab printer)')
+                    help='3D print step: printer size in mm (e.g. 250x250x250 for a Bambu Lab printer). Without --parts '
+                         'the whole model is cut on a grid; with --parts only parts bigger than this are cut.')
     args = ap.parse_args()
 
     paths = []
@@ -603,7 +645,10 @@ def main():
                 for name, n, vis in scan_layers(p):
                     log('  %-60s %6d objects%s' % (name, n, '' if vis else '  (hidden)'))
                 continue
-            ok = convert(p, args) and ok
+            if args.split or args.cut or p.lower().endswith('.stl'):
+                ok = make_print(p, args) and ok
+            else:
+                ok = convert(p, args) and ok
         except (ValueError, OSError) as e:
             log('  Could not convert: %s' % e)
             ok = False
