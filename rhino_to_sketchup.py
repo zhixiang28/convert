@@ -1,0 +1,537 @@
+#!/usr/bin/env python3
+"""Rhino .3dm -> SketchUp-friendly DAE / OBJ / STL, run on your own computer.
+
+Use this for files too big for the browser converter (index.html). The browser
+reader has a hard 2 GB memory limit, so .3dm files over roughly 500 MB can fail
+there. This script uses McNeel's native rhino3dm reader and is limited only by
+your computer's RAM (about 2x the file size is typical).
+
+Setup (once):
+    pip install rhino3dm
+
+Convert:
+    python rhino_to_sketchup.py "My model.3dm"
+    python rhino_to_sketchup.py "My model.3dm" --formats dae,obj,stl --units millimeter
+    python rhino_to_sketchup.py *.3dm --hidden --curves
+
+Output goes next to the .3dm file (or to --out). In SketchUp: File > Import,
+choose COLLADA (*.dae). Each Rhino layer comes in as its own group.
+"""
+import argparse
+import datetime
+import glob
+import math
+import os
+import re
+import struct
+import sys
+import time
+from array import array
+
+try:
+    import rhino3dm as rh
+except ImportError:
+    sys.exit("The Rhino reader is not installed. Run:  pip install rhino3dm")
+
+UNIT_INFO = {  # UnitSystem value -> (name, metres)
+    0: ('unitless', 1), 1: ('micron', 1e-6), 2: ('millimeter', 0.001), 3: ('centimeter', 0.01),
+    4: ('meter', 1), 5: ('kilometer', 1000), 6: ('microinch', 2.54e-8), 7: ('mil', 2.54e-5),
+    8: ('inch', 0.0254), 9: ('foot', 0.3048), 10: ('mile', 1609.344), 12: ('angstrom', 1e-10),
+    13: ('nanometer', 1e-9), 14: ('decimeter', 0.1), 15: ('dekameter', 10), 16: ('hectometer', 100),
+    17: ('megameter', 1e6), 18: ('gigameter', 1e9), 19: ('yard', 0.9144),
+}
+UNIT_BY_NAME = {v[0]: v for v in UNIT_INFO.values()}
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+def rgb(c):
+    """rhino3dm colours come back as (r, g, b, a) tuples."""
+    if c is None:
+        return None
+    return (int(c[0]), int(c[1]), int(c[2]))
+
+
+def hexc(c):
+    return '#%02x%02x%02x' % c
+
+
+def enum_val(e):
+    return int(e) if not hasattr(e, 'value') else int(e.value)
+
+
+# ---------------------------------------------------------------- read
+class Group:
+    __slots__ = ('layer', 'mat', 'pos', 'idx')
+
+    def __init__(self, layer, mat, idx_type='I'):
+        self.layer, self.mat = layer, mat
+        self.pos = array('d')
+        self.idx = array(idx_type)
+
+    @property
+    def nverts(self):
+        return len(self.pos) // 3
+
+
+def read_model(path, hidden=False, curves=False, subd_level=2, curve_segs=32):
+    size = os.path.getsize(path)
+    if size == 0:
+        raise ValueError('The file is empty (0 bytes). If it lives in OneDrive/Dropbox/iCloud, make sure it is fully downloaded.')
+    with open(path, 'rb') as fh:
+        head = fh.read(32)
+    if not head.startswith(b'3D Geometry File Format'):
+        raise ValueError('This is not a Rhino .3dm file: it does not start with the Rhino header.')
+    ver = head[24:32].decode('latin1').strip()
+
+    t = time.time()
+    doc = rh.File3dm.Read(path)
+    if doc is None:
+        raise ValueError('The Rhino reader could not open this file (Rhino file version %s). '
+                         'It may be damaged or cut off; try opening it in Rhino and using Save As.' % ver)
+    log('  read in %.1fs (Rhino file version %s)' % (time.time() - t, ver))
+
+    unit_val = enum_val(doc.Settings.ModelUnitSystem)
+    unit = UNIT_INFO.get(unit_val, ('unitless', 1))
+
+    layers = []
+    for i, l in enumerate(doc.Layers):
+        layers.append({'name': l.FullPath or l.Name or 'Layer %d' % i, 'color': rgb(l.Color),
+                       'visible': l.IsVisible, 'rmat': l.RenderMaterialIndex})
+    hidden_paths = [l['name'] for l in layers if not l['visible']]
+    for l in layers:
+        l['hidden'] = any(l['name'] == p or l['name'].startswith(p + '::') for p in hidden_paths)
+
+    mats = []
+    for i, m in enumerate(doc.Materials):
+        mats.append({'name': m.Name or 'Material %d' % i, 'color': rgb(m.DiffuseColor),
+                     'alpha': 1 - (m.Transparency or 0)})
+
+    objs = list(doc.Objects)
+    by_id = {str(o.Attributes.ObjectId): o for o in objs}
+
+    groups = {}       # (layer, mat) -> Group
+    line_groups = {}  # layer -> Group (idx holds segment pairs)
+    mat_table = {}    # key -> {name, color, alpha}
+    stats = {'meshed': 0, 'curves': 0, 'skipped': {}, 'noMesh': 0, 'hiddenSkipped': 0,
+             'blocks': 0, 'tris': 0, 'verts': 0}
+
+    def skip(why):
+        stats['skipped'][why] = stats['skipped'].get(why, 0) + 1
+
+    MS, CS, OT = rh.ObjectMaterialSource, rh.ObjectColorSource, rh.ObjectType
+
+    def pick_material(a, layer):
+        ms = a.MaterialSource
+        mi = -1
+        if ms == MS.MaterialFromObject:
+            mi = a.MaterialIndex
+        elif layer:
+            mi = layer['rmat']
+        if 0 <= mi < len(mats):
+            m = mats[mi]
+            key = 'm%d' % mi
+            mat_table.setdefault(key, {'name': m['name'], 'color': m['color'] or (200, 200, 200), 'alpha': m['alpha']})
+            return key
+        c = rgb(a.ObjectColor) if a.ColorSource == CS.ColorFromObject else (layer['color'] if layer else None)
+        if not c or c == (0, 0, 0):
+            c = (200, 200, 200)  # black reads badly as a SketchUp material
+        key = 'c' + hexc(c)
+        mat_table.setdefault(key, {'name': 'Colour ' + hexc(c)[1:].upper(), 'color': c, 'alpha': 1})
+        return key
+
+    def xform_pts(p, xf):
+        if not xf:
+            return p
+        a, b, c, d, e, f, g, h, i, j, k, l = xf[:12]
+        out = [0.0] * len(p)
+        for n in range(0, len(p), 3):
+            x, y, z = p[n], p[n + 1], p[n + 2]
+            out[n] = a * x + b * y + c * z + d
+            out[n + 1] = e * x + f * y + g * z + h
+            out[n + 2] = i * x + j * y + k * z + l
+        return out
+
+    def add_mesh(mesh, xf, lname, mkey):
+        if mesh is None:
+            return False
+        nv = mesh.Vertices.Count
+        if nv < 3 or mesh.Faces.Count == 0:
+            return False
+        p = xform_pts(mesh.Vertices.ToFloatArray(), xf)
+        q = mesh.Faces.ToIntArray(False)  # 4 per face; triangle when the last two match
+        g = groups.get((lname, mkey))
+        if g is None:
+            g = groups[(lname, mkey)] = Group(lname, mkey)
+        base = g.nverts
+        g.pos.extend(p)
+        tri = array('I')
+        for n in range(0, len(q), 4):
+            a, b, c, d = q[n] + base, q[n + 1] + base, q[n + 2] + base, q[n + 3] + base
+            tri.extend((a, b, c))
+            if q[n + 2] != q[n + 3]:
+                tri.extend((c, d, a))
+        g.idx.extend(tri)
+        stats['tris'] += len(tri) // 3
+        stats['verts'] += nv
+        return True
+
+    def add_curve(curve, xf, lname, mkey):
+        pts = []
+        if isinstance(curve, rh.LineCurve):
+            pts = [curve.PointAtStart, curve.PointAtEnd]
+        elif isinstance(curve, rh.PolylineCurve):
+            pts = [curve.Point(i) for i in range(curve.PointCount)]
+        else:
+            d0, d1 = curve.Domain.T0, curve.Domain.T1
+            n = curve_segs
+            if getattr(curve, 'Degree', 3) == 1 and hasattr(curve, 'Points'):
+                n = max(1, len(curve.Points) - 1)
+            pts = [curve.PointAt(d0 + (d1 - d0) * i / n) for i in range(n + 1)]
+        if len(pts) < 2:
+            return False
+        flat = []
+        for pt in pts:
+            flat.extend((pt.X, pt.Y, pt.Z))
+        flat = xform_pts(flat, xf)
+        g = line_groups.get(lname)
+        if g is None:
+            g = line_groups[lname] = Group(lname, mkey)
+        base = g.nverts
+        g.pos.extend(flat)
+        for i in range(len(pts) - 1):
+            g.idx.extend((base + i, base + i + 1))
+        return True
+
+    def mul(a, b):  # 4x4 row-major
+        return [sum(a[i * 4 + j] * b[j * 4 + k] for j in range(4)) for i in range(4) for k in range(4)]
+
+    def handle(obj, xf, depth, parent_layer):
+        g, a = obj.Geometry, obj.Attributes
+        li = a.LayerIndex
+        layer = layers[li] if 0 <= li < len(layers) else parent_layer
+        if not hidden and depth == 0 and (not a.Visible or (layer and layer['hidden'])):
+            stats['hiddenSkipped'] += 1
+            return
+        lname = layer['name'] if layer else 'Default'
+        T = g.ObjectType
+        ok = False
+        if T == OT.Mesh:
+            ok = add_mesh(g, xf, lname, pick_material(a, layer))
+        elif T == OT.Brep:
+            mk = pick_material(a, layer)
+            for i in range(len(g.Faces)):
+                if add_mesh(g.Faces[i].GetMesh(rh.MeshType.Any), xf, lname, mk):
+                    ok = True
+            if not ok:
+                stats['noMesh'] += 1
+        elif T == OT.Extrusion:
+            ok = add_mesh(g.GetMesh(rh.MeshType.Any), xf, lname, pick_material(a, layer))
+            if not ok:
+                stats['noMesh'] += 1
+        elif T == OT.SubD:
+            try:
+                g.Subdivide(subd_level)
+                ok = add_mesh(rh.Mesh.CreateFromSubDControlNet(g, False), xf, lname, pick_material(a, layer))
+            except Exception:
+                ok = False
+            if not ok:
+                stats['noMesh'] += 1
+        elif T == OT.InstanceReference:
+            idef = doc.InstanceDefinitions.FindId(g.ParentIdefId)
+            if idef is not None and depth < 12:
+                stats['blocks'] += 1
+                m = list(g.Xform.ToFloatArray(True))
+                nxf = mul(xf, m) if xf else m
+                for oid in idef.GetObjectIds():
+                    o = by_id.get(str(oid))
+                    if o is not None:
+                        handle(o, nxf, depth + 1, layer)
+                return
+            skip('Block (missing definition)')
+            return
+        elif T == OT.Curve:
+            if curves:
+                if add_curve(g, xf, lname, pick_material(a, layer)):
+                    stats['curves'] += 1
+                return
+            skip('Curves')
+            return
+        else:
+            names = {OT.PointSet: 'Point clouds', OT.Point: 'Points', OT.TextDot: 'Text dots', OT.Light: 'Lights',
+                     OT.Annotation: 'Annotations', OT.Hatch: 'Hatches', OT.Detail: 'Details'}
+            skip(names.get(T, 'Other objects'))
+            return
+        if ok:
+            stats['meshed'] += 1
+
+    n = len(objs)
+    t = time.time()
+    for i, o in enumerate(objs):
+        if not o.Attributes.IsInstanceDefinitionObject:
+            handle(o, None, 0, None)
+        if (i + 1) % 2000 == 0 and time.time() - t > 2:
+            log('  meshing objects: %d / %d' % (i + 1, n))
+            t = time.time()
+
+    return {'unit': {'name': unit[0], 'meters': unit[1], 'value': unit_val},
+            'groups': list(groups.values()), 'lines': list(line_groups.values()),
+            'materials': mat_table, 'stats': stats, 'layerCount': len(layers)}
+
+
+# ---------------------------------------------------------------- write
+def fmt(v):
+    r = round(v, 5)
+    if r == 0:
+        return '0'
+    s = repr(r)
+    return s[:-2] if s.endswith('.0') else s
+
+
+def xml(s):
+    return (str(s).replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
+            .replace('"', '&quot;').replace("'", '&apos;'))
+
+
+def safe_id(s, used):
+    b = re.sub(r'[^A-Za-z0-9_\-]+', '_', str(s))
+    b = re.sub(r'^([^A-Za-z_])', r'_\1', b) or 'id'
+    i, n = b, 2
+    while i in used:
+        i = '%s_%d' % (b, n)
+        n += 1
+    used.add(i)
+    return i
+
+
+def write_nums(fh, arr, f, scale=None, offset=0):
+    """Write a big number array in chunks so we never build one huge string."""
+    step = 60000
+    first = True
+    for s in range(0, len(arr), step):
+        chunk = arr[s:s + step]
+        if scale is not None:
+            txt = ' '.join(f(v * scale) for v in chunk)
+        else:
+            txt = ' '.join(str(v + offset) for v in chunk)
+        if not first:
+            fh.write(' ')
+        fh.write(txt)
+        first = False
+
+
+def write_dae(model, scale, meta, path):
+    used, mat_ids = set(), {}
+    with open(path, 'w', encoding='utf-8', newline='\n') as fh:
+        now = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+        u = meta['outUnit']
+        fh.write('<?xml version="1.0" encoding="utf-8"?>\n'
+                 '<COLLADA xmlns="http://www.collada.org/2005/11/COLLADASchema" version="1.4.1">\n'
+                 '<asset><contributor><authoring_tool>Rhino to SketchUp converter</authoring_tool><comments>%s</comments></contributor>'
+                 '<created>%s</created><modified>%s</modified><unit name="%s" meter="%s"/><up_axis>Z_UP</up_axis></asset>\n'
+                 % (xml(meta['source']), now, now, u['name'], u['meters']))
+        effects, materials = [], []
+        for key, m in model['materials'].items():
+            mid = safe_id('mat_' + m['name'], used)
+            mat_ids[key] = mid
+            col = ' '.join('%.4f' % (v / 255) for v in m['color'])
+            tr = ('<transparent opaque="A_ONE"><color>0 0 0 %.3f</color></transparent><transparency><float>1</float></transparency>'
+                  % m['alpha']) if m['alpha'] < 1 else ''
+            effects.append('<effect id="%s-fx"><profile_COMMON><technique sid="common"><lambert><diffuse><color>%s 1</color></diffuse>%s'
+                           '</lambert></technique></profile_COMMON></effect>\n' % (mid, col, tr))
+            materials.append('<material id="%s" name="%s"><instance_effect url="#%s-fx"/></material>\n' % (mid, xml(m['name']), mid))
+        fh.write('<library_effects>\n%s</library_effects>\n' % ''.join(effects))
+        fh.write('<library_materials>\n%s</library_materials>\n' % ''.join(materials))
+
+        by_layer = {}
+        for g in model['groups']:
+            by_layer.setdefault(g.layer, ([], []))[0].append(g)
+        for g in model['lines']:
+            by_layer.setdefault(g.layer, ([], []))[1].append(g)
+
+        fh.write('<library_geometries>\n')
+        nodes = []
+        for lname, (tris, lines) in by_layer.items():
+            gid = safe_id('geo_' + lname, used)
+            parts = tris + lines
+            npos = sum(len(g.pos) for g in parts)
+            fh.write('<geometry id="%s" name="%s"><mesh><source id="%s-p"><float_array id="%s-pa" count="%d">'
+                     % (gid, xml(lname), gid, gid, npos))
+            first = True
+            for g in parts:
+                if len(g.pos):
+                    if not first:
+                        fh.write(' ')
+                    write_nums(fh, g.pos, fmt, scale)
+                    first = False
+            fh.write('</float_array><technique_common><accessor source="#%s-pa" count="%d" stride="3">'
+                     '<param name="X" type="float"/><param name="Y" type="float"/><param name="Z" type="float"/>'
+                     '</accessor></technique_common></source><vertices id="%s-v"><input semantic="POSITION" source="#%s-p"/></vertices>'
+                     % (gid, npos // 3, gid, gid))
+            base, binds = 0, []
+            for g in tris:
+                mid = mat_ids[g.mat]
+                if mid not in binds:
+                    binds.append(mid)
+                fh.write('<triangles material="%s" count="%d"><input semantic="VERTEX" source="#%s-v" offset="0"/><p>'
+                         % (mid, len(g.idx) // 3, gid))
+                write_nums(fh, g.idx, None, offset=base)
+                fh.write('</p></triangles>')
+                base += g.nverts
+            for g in lines:
+                mid = mat_ids[g.mat]
+                if mid not in binds:
+                    binds.append(mid)
+                fh.write('<lines material="%s" count="%d"><input semantic="VERTEX" source="#%s-v" offset="0"/><p>'
+                         % (mid, len(g.idx) // 2, gid))
+                write_nums(fh, g.idx, None, offset=base)
+                fh.write('</p></lines>')
+                base += g.nverts
+            fh.write('</mesh></geometry>\n')
+            bind = ''.join('<instance_material symbol="%s" target="#%s"/>' % (m, m) for m in binds)
+            nodes.append('<node id="%s" name="%s"><instance_geometry url="#%s"><bind_material><technique_common>%s'
+                         '</technique_common></bind_material></instance_geometry></node>\n'
+                         % (safe_id('node_' + lname, used), xml(lname.replace('::', ' - ')), gid, bind))
+        fh.write('</library_geometries>\n')
+        fh.write('<library_visual_scenes><visual_scene id="scene" name="%s">\n%s</visual_scene></library_visual_scenes>\n'
+                 '<scene><instance_visual_scene url="#scene"/></scene>\n</COLLADA>\n' % (xml(meta['name']), ''.join(nodes)))
+
+
+def write_obj(model, scale, meta, obj_path, mtl_path):
+    used, mname = set(), {}
+    with open(mtl_path, 'w', encoding='utf-8', newline='\n') as fh:
+        fh.write('# %s\n' % meta['name'])
+        for key, m in model['materials'].items():
+            n = safe_id(m['name'], used)
+            mname[key] = n
+            r, g, b = (v / 255 for v in m['color'])
+            fh.write('newmtl %s\nKd %.4f %.4f %.4f\nd %.3f\nillum 1\n\n' % (n, r, g, b, m['alpha']))
+    with open(obj_path, 'w', encoding='utf-8', newline='\n') as fh:
+        fh.write('# %s - converted from Rhino, units: %s\nmtllib %s\n' % (meta['name'], meta['outUnit']['name'], os.path.basename(mtl_path)))
+        off, last = 1, None
+        for g in sorted(model['groups'], key=lambda g: g.layer):
+            if g.layer != last:
+                fh.write('g %s\n' % re.sub(r'\s+', '_', g.layer).replace('::', '-'))
+                last = g.layer
+            P = g.pos
+            for s in range(0, len(P), 60000):
+                c = P[s:s + 60000]
+                fh.write(''.join('v %s %s %s\n' % (fmt(c[i] * scale), fmt(c[i + 1] * scale), fmt(c[i + 2] * scale))
+                                 for i in range(0, len(c), 3)))
+            fh.write('usemtl %s\n' % mname[g.mat])
+            I = g.idx
+            for s in range(0, len(I), 60000):
+                c = I[s:s + 60000]
+                fh.write(''.join('f %d %d %d\n' % (c[i] + off, c[i + 1] + off, c[i + 2] + off) for i in range(0, len(c), 3)))
+            off += g.nverts
+
+
+def write_stl(model, scale, path):
+    n = sum(len(g.idx) // 3 for g in model['groups'])
+    pack = struct.Struct('<12fH').pack
+    with open(path, 'wb') as fh:
+        fh.write(b'Converted from Rhino .3dm'.ljust(80, b'\0'))
+        fh.write(struct.pack('<I', n))
+        for g in model['groups']:
+            P, I = g.pos, g.idx
+            buf = []
+            for t in range(0, len(I), 3):
+                a, b, c = I[t] * 3, I[t + 1] * 3, I[t + 2] * 3
+                ax, ay, az = P[a], P[a + 1], P[a + 2]
+                bx, by, bz = P[b], P[b + 1], P[b + 2]
+                cx, cy, cz = P[c], P[c + 1], P[c + 2]
+                ux, uy, uz = bx - ax, by - ay, bz - az
+                vx, vy, vz = cx - ax, cy - ay, cz - az
+                nx, ny, nz = uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx
+                l = math.sqrt(nx * nx + ny * ny + nz * nz) or 1
+                buf.append(pack(nx / l, ny / l, nz / l, ax * scale, ay * scale, az * scale,
+                                bx * scale, by * scale, bz * scale, cx * scale, cy * scale, cz * scale, 0))
+                if len(buf) >= 50000:
+                    fh.write(b''.join(buf))
+                    buf = []
+            fh.write(b''.join(buf))
+
+
+# ---------------------------------------------------------------- main
+def mb(path):
+    return '%.1f MB' % (os.path.getsize(path) / 1048576)
+
+
+def convert(path, args):
+    log('Converting %s (%s)' % (path, mb(path)))
+    model = read_model(path, hidden=args.hidden, curves=args.curves, subd_level=args.subd)
+    s = model['stats']
+    if args.units == 'auto':
+        out_u = {'name': model['unit']['name'], 'meters': model['unit']['meters']}
+    else:
+        name, meters = UNIT_BY_NAME[args.units]
+        out_u = {'name': name, 'meters': meters}
+    base = os.path.splitext(os.path.basename(path))[0]
+    out_dir = args.out or os.path.dirname(os.path.abspath(path))
+    os.makedirs(out_dir, exist_ok=True)
+    meta = {'name': base, 'source': os.path.basename(path), 'outUnit': out_u}
+    scale = model['unit']['meters'] / out_u['meters']
+
+    log('  %d objects meshed, %d triangles, %d blocks, %d layers' % (s['meshed'], s['tris'], s['blocks'], model['layerCount']))
+    if s['hiddenSkipped']:
+        log('  %d hidden objects skipped (use --hidden to include them)' % s['hiddenSkipped'])
+    if s['noMesh']:
+        log('  %d surfaces had no render mesh saved in the file and were left out.' % s['noMesh'])
+        log('    Fix: open the file in Rhino, run Mesh or shade the viewport, then save normally (not "Save small").')
+    for why, n in sorted(s['skipped'].items()):
+        log('  skipped %d: %s' % (n, why))
+    if not model['groups'] and not model['lines']:
+        log('  No 3D geometry was found to convert.')
+        return False
+
+    fmts = [f.strip().lower() for f in args.formats.split(',') if f.strip()]
+    written = []
+    if 'dae' in fmts:
+        p = os.path.join(out_dir, base + '.dae')
+        write_dae(model, scale, meta, p)
+        written.append(p)
+    if 'obj' in fmts:
+        p, m = os.path.join(out_dir, base + '.obj'), os.path.join(out_dir, base + '.mtl')
+        write_obj(model, scale, meta, p, m)
+        written += [p, m]
+    if 'stl' in fmts:
+        p = os.path.join(out_dir, base + '.stl')
+        write_stl(model, scale, p)
+        written.append(p)
+    for p in written:
+        log('  wrote %s (%s)' % (p, mb(p)))
+    log('  units: %s' % out_u['name'])
+    return True
+
+
+def main():
+    ap = argparse.ArgumentParser(description='Convert Rhino .3dm files to SketchUp-friendly DAE / OBJ / STL on this computer.')
+    ap.add_argument('files', nargs='+', help='.3dm files (wildcards OK)')
+    ap.add_argument('--formats', default='dae', help='comma list of dae, obj, stl (default: dae)')
+    ap.add_argument('--units', default='auto', choices=['auto'] + sorted(UNIT_BY_NAME), help='output units (default: same as the Rhino file)')
+    ap.add_argument('--hidden', action='store_true', help='include hidden objects and hidden layers')
+    ap.add_argument('--curves', action='store_true', help='include curves as edges (DAE only)')
+    ap.add_argument('--subd', type=int, default=2, help='SubD smoothness level (default 2)')
+    ap.add_argument('--out', help='output folder (default: next to each .3dm)')
+    args = ap.parse_args()
+
+    paths = []
+    for f in args.files:
+        paths += sorted(glob.glob(f)) or [f]
+    ok = True
+    for p in paths:
+        try:
+            ok = convert(p, args) and ok
+        except (ValueError, OSError) as e:
+            log('  Could not convert: %s' % e)
+            ok = False
+        except MemoryError:
+            log('  Ran out of memory. Close other programs, or split the model in Rhino (Export Selected).')
+            ok = False
+    sys.exit(0 if ok else 1)
+
+
+if __name__ == '__main__':
+    main()

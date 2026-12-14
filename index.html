@@ -185,7 +185,14 @@ ${functionBody}
   function readModel(rhino, bytes, opts) {
     opts = Object.assign({ hidden: false, curves: false, subdLevel: 2, curveSegs: 32 }, opts || {});
     const doc = rhino.File3dm.fromByteArray(bytes);
-    if (!doc) throw new Error('This does not look like a Rhino .3dm file (or it is from a newer Rhino than the reader supports).');
+    if (!doc) {
+      const head = String.fromCharCode(...bytes.subarray(0, 23));
+      const mb = Math.round(bytes.length / 1048576);
+      if (!bytes.length) throw new Error('The file is empty (0 bytes). If it is in OneDrive, Dropbox or iCloud, make sure it is fully downloaded.');
+      if (head !== '3D Geometry File Format') throw new Error('This is not a Rhino .3dm file: it does not start with the Rhino header.');
+      if (mb > 400) throw new Error('This file is ' + mb + ' MB, too large for the in-browser reader (it has a 2 GB memory limit). Use rhino_to_sketchup.py to convert it on your computer, or split the model in Rhino with Export Selected.');
+      throw new Error('The Rhino reader could not open this file. It may be damaged or cut off: open it in Rhino and use Save As, then try again.');
+    }
     const unitVal = doc.settings().modelUnitSystem.value;
     const unit = UNIT_INFO[unitVal] || ['unitless', 1];
 
