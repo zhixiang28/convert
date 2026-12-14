@@ -158,9 +158,16 @@ def cut(model, out_dir, base, build, log, info=None, close=True, flat=False):
         return []
     origin, size, n = info
     total = n[0] * n[1] * n[2]
-    if total > 5000:
-        log('  That is too many pieces to cut sensibly (%d). Pick a bigger print size, or scale the model down in Rhino first.' % total)
-        return []
+    if total > 5000:  # big grid: count only the blocks that hold geometry (most are empty air)
+        occ = set()
+        for g in model['groups']:
+            P = np.asarray(g.pos, dtype=np.float64).reshape(-1, 3) * to_mm
+            c = np.clip(np.floor((P - origin) / np.asarray(build, float)).astype(np.int64), 0, np.array(n) - 1)
+            occ.update(np.unique(c[:, 0] + n[0] * (c[:, 1] + n[1] * c[:, 2])).tolist())
+        log('  %d of the %d grid blocks hold part of the model.' % (len(occ), total))
+        if len(occ) > 60000:
+            log('  That is too many pieces to cut sensibly (%d). Pick a bigger print size, or scale the model down in Rhino first.' % len(occ))
+            return []
     folder = os.path.join(out_dir, base + '_3dprint')
     os.makedirs(folder, exist_ok=True)
     tmp = {}  # cell -> temp file path
@@ -181,6 +188,7 @@ def cut(model, out_dir, base, build, log, info=None, close=True, flat=False):
     edges = _cut_positions(model['groups'], to_mm, origin, size, build, n)
     done, all_tris = 0, sum(len(g.idx) // 3 for g in model['groups'])
     clipped = 0
+    last_pct = [-1]
     caps_made = [0, 0]  # cut faces filled, cross-section outlines that did not close
     for g in model['groups']:
         P = np.frombuffer(g.pos, dtype=np.float64).reshape(-1, 3) * to_mm
@@ -219,11 +227,17 @@ def cut(model, out_dir, base, build, log, info=None, close=True, flat=False):
             for cell, lst in per_cell.items():
                 emit(cell, _records(np.array(lst, dtype=np.float64)))
             done += len(It)
-            log('  cutting: %d%%' % (100 * done // max(all_tris, 1)))
+            pct = 100 * done // max(all_tris, 1)
+            if pct != last_pct[0]:
+                last_pct[0] = pct
+                log('  cutting: %d%%' % pct)
 
         if close:  # fill the faces each cut opened, so every piece is a closed solid
+            lo_g, hi_g = P.min(0), P.max(0)
             for axis in range(3):
                 for k in range(1, n[axis]):
+                    if not lo_g[axis] < edges[axis][k - 1] < hi_g[axis]:
+                        continue  # this cut does not pass through this part
                     loops, broken = _section_loops(P, I.astype(np.int64), axis, edges[axis][k - 1])
                     caps_made[1] += broken
                     if not loops:

@@ -747,7 +747,7 @@ def make_print(path, args):
     log('3D print files from %s (%s)' % (path, mb(path)))
     split, build = getattr(args, 'split', None), getattr(args, 'cut', None)
     if path.lower().endswith('.stl'):
-        model = print_cut.load_stl(path, by_part=split == 'object', log=log)
+        model = print_cut.load_stl(path, by_part=split == 'object' or not split, log=log)  # grid: each piece solid on its own
         if split == 'layer':
             split = 'object'  # an STL has no layers: it is one part, or its separate pieces
     else:
