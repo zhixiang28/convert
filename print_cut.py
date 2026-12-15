@@ -100,27 +100,82 @@ def _clip(tri, edges):
     return polys
 
 
+def _sliding_min(a, w):
+    """m[j] = min(a[max(0, j - w) .. j]) and where it is, by doubling (no Python loop over a)."""
+    m, arg = a.copy(), np.arange(len(a))
+    span = 1
+    while span <= w:
+        step = min(span, w + 1 - span)
+        sh_m = np.concatenate([np.full(step, np.inf), m[:-step]])
+        sh_a = np.concatenate([np.zeros(step, np.int64), arg[:-step]])
+        better = sh_m < m
+        m, arg = np.where(better, sh_m, m), np.where(better, sh_a, arg)
+        span += step
+    return m, arg
+
+
 def _cut_positions(groups, to_mm, origin, size, build, n):
-    """Cut positions per axis. Pieces are spread evenly (never bigger than the printer), and each
-    cut is placed in the widest gap between mesh corners near its spot, so it does not run through
-    a wall face or graze a corner (which would leave slivers and broken cut faces)."""
+    """Cut positions per axis. No piece is bigger than the printer; within that, the cuts are
+    placed where they cross the least of the model (fewest faces), so seams land in gaps and thin
+    spots instead of through the middle of solid parts. Each cut is then nudged into the widest
+    gap between mesh corners, so it does not graze a corner or run along a face."""
     edges = []
     for ax in range(3):
         if n[ax] < 2:
             edges.append(np.zeros(0))
             continue
-        coords = np.sort(np.concatenate([np.asarray(g.pos, dtype=np.float64).reshape(-1, 3)[:, ax] * to_mm
-                                         for g in groups]))
-        step = size[ax] / n[ax]
-        room = min(1.0, max(build[ax] - step, 0.0) / 2) or 0.5
+        lo_t, hi_t, coords = [], [], []
+        for g in groups:
+            P = np.asarray(g.pos, dtype=np.float64).reshape(-1, 3)[:, ax] * to_mm
+            I = np.asarray(g.idx, dtype=np.int64).reshape(-1, 3)
+            v = P[I]
+            lo_t.append(v.min(1))
+            hi_t.append(v.max(1))
+            coords.append(P)
+        lo_t, hi_t = np.sort(np.concatenate(lo_t)), np.sort(np.concatenate(hi_t))
+        coords = np.sort(np.concatenate(coords))
+        B = build[ax] - 2.0  # 1 mm each side for the corner nudge
+        h = max(0.5, min(2.0, size[ax] / 4000))
+        xs = origin[ax] + np.arange(0, size[ax] + h, h)
+        cost = (np.searchsorted(lo_t, xs) - np.searchsorted(hi_t, xs)).astype(np.float64)
+        cost += 1e-6 * np.arange(len(xs)) % 1  # stable ties
+        W = int(B / h)
+        wmin = max(1, int(0.25 * B / h))  # no sliver pieces
+        k = n[ax] - 1
+        INF = np.inf
+        dp = np.full(len(xs), INF)
+        dp[0] = 0.0
+        back = []
+        ok = True
+        for st in range(k):
+            m, arg = _sliding_min(np.concatenate([np.full(wmin, INF), dp])[:len(dp)], W - wmin)
+            arg = arg - wmin
+            nd = cost + m
+            nd[0] = INF
+            back.append(arg)
+            dp = nd
+        end = len(xs) - 1
+        tail = np.arange(len(xs))
+        dp[(end - tail) > W] = INF
+        if not np.isfinite(dp).any():
+            ok = False
+        if ok:
+            j = int(np.argmin(dp))
+            pos = []
+            for st in range(k - 1, -1, -1):
+                pos.append(j)
+                j = int(back[st][j])
+            pos = xs[np.array(pos[::-1])]
+        else:  # fall back to even spacing
+            pos = origin[ax] + np.arange(1, n[ax]) * size[ax] / n[ax]
         E = []
-        for k in range(1, n[ax]):
-            c = origin[ax] + k * step
+        for c in pos:
+            room = 1.0
             lo, hi = np.searchsorted(coords, [c - room, c + room])
             pts = np.concatenate([[c - room], coords[lo:hi], [c + room]])
             gaps = np.diff(pts)
             mid = (pts[:-1] + pts[1:]) / 2
-            best = np.lexsort((np.abs(mid - c), -np.round(gaps, 4)))[0]  # widest gap, then nearest
+            best = np.lexsort((np.abs(mid - c), -np.round(gaps, 4)))[0]
             E.append(float(mid[best]))
         edges.append(np.array(E))
     return edges
@@ -185,6 +240,8 @@ def cut(model, out_dir, base, build, log, info=None, close=True, flat=False):
         with open(p, 'ab') as fh:
             fh.write(rec.tobytes())
 
+    n = [max(n[a], int(math.ceil(size[a] / (build[a] - 2.0 - 1e-9))) if size[a] > build[a] - 2.0 else n[a])
+         for a in range(3)]
     edges = _cut_positions(model['groups'], to_mm, origin, size, build, n)
     done, all_tris = 0, sum(np.asarray(g.idx).size // 3 for g in model['groups'])
     clipped = 0
