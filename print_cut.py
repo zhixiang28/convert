@@ -243,12 +243,16 @@ def cut(model, out_dir, base, build, log, info=None, close=True, flat=False):
     n = [max(n[a], int(math.ceil(size[a] / (build[a] - 2.0 - 1e-9))) if size[a] > build[a] - 2.0 else n[a])
          for a in range(3)]
     edges = _cut_positions(model['groups'], to_mm, origin, size, build, n)
+    # work relative to the model corner: far from 0,0,0 the float32 piece files cannot hold the
+    # cut-face corners apart, which tears small holes in the caps
+    shift = np.asarray(origin, dtype=np.float64)
+    edges = [np.asarray(e, dtype=np.float64) - shift[a] for a, e in enumerate(edges)]
     done, all_tris = 0, sum(np.asarray(g.idx).size // 3 for g in model['groups'])
     clipped = 0
     last_pct = [-1]
     caps_made = [0, 0]  # cut faces filled, cross-section outlines that did not close
     for g in model['groups']:
-        P = np.frombuffer(g.pos, dtype=np.float64).reshape(-1, 3) * to_mm
+        P = np.frombuffer(g.pos, dtype=np.float64).reshape(-1, 3) * to_mm - shift
         I = np.frombuffer(g.idx, dtype=np.uint32).reshape(-1, 3)
         for ax in range(3):  # corners a hair off a cut go exactly onto it (no micro slivers)
             if len(edges[ax]):
@@ -317,13 +321,14 @@ def cut(model, out_dir, base, build, log, info=None, close=True, flat=False):
     pieces = []
     for cell in sorted(tmp, key=lambda c: (c[2], c[1], c[0])):
         part = tmp[cell]
-        if close or flat:
-            T = np.fromfile(part, dtype=STL_REC)['v'].astype(np.float64)
-            if close:  # make cap and side corners meet exactly
-                T = fix_t_junctions(T)
-            if flat and len(T):  # each piece on the bed on its own biggest flat side
-                T = _piece_on_bed(T, build)
-            _records(T).tofile(part)
+        T = np.fromfile(part, dtype=STL_REC)['v'].astype(np.float64)
+        if close:  # make cap and side corners meet exactly
+            T = fix_t_junctions(T)
+        if flat and len(T):  # each piece on the bed on its own biggest flat side
+            T = _piece_on_bed(T, build)
+        elif len(T):
+            T = T + shift  # back to its real position
+        _records(T).tofile(part)
         count = os.path.getsize(part) // STL_REC.itemsize
         stl = part[:-5] + '.stl'
         with open(stl, 'wb') as out, open(part, 'rb') as src:
@@ -354,8 +359,8 @@ def cut(model, out_dir, base, build, log, info=None, close=True, flat=False):
         for cell, stl, count in pieces:
             rng = []
             for i in range(3):
-                lo = 0 if cell[i] == 0 else edges[i][cell[i] - 1] - origin[i]
-                hi = size[i] if cell[i] >= len(edges[i]) else edges[i][cell[i]] - origin[i]
+                lo = 0 if cell[i] == 0 else edges[i][cell[i] - 1]
+                hi = size[i] if cell[i] >= len(edges[i]) else edges[i][cell[i]]
                 rng += [round(lo, 1), round(hi, 1)]
             fh.write('%-40s %-12d X %g-%g  Y %g-%g  Z %g-%g\n' % ((os.path.basename(stl), count) + tuple(rng)))
     log('  %d pieces written to %s (%d triangles were cut at piece walls)' % (len(pieces), folder, clipped))
