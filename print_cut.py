@@ -1000,7 +1000,7 @@ def solidify_mesh(P, I, t, tol):
                     nid = base + len(extra) - 1
                     tris = [tuple(nid if v == -1 else v for v in tr) for tr in tris]
                 caps.extend(tris)
-            allP = np.concatenate([P] + ([np.array(extra)] if extra else []))
+            allP = np.concatenate(newP + ([np.array(extra)] if extra else []))  # caps index past earlier fills
             capI = np.array(caps, dtype=np.int64).reshape(-1, 3)
             area0, area_cap = _area(P, C2), _area(allP, capI)
             closed = np.concatenate([C2, capI])
